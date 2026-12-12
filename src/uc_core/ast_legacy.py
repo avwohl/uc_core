@@ -36,6 +36,7 @@ class BasicType(TypeNode):
     is_signed: Optional[bool] = None  # None = default, True = signed, False = unsigned
     is_const: bool = False
     is_volatile: bool = False
+    bit_width: Optional[int] = None
 
 
 @dataclass(kw_only=True)

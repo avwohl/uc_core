@@ -6,7 +6,16 @@ All notable changes to uc_core land here. Format follows
 surface (the `uc_core` Python API, the AST node shapes re-exported from
 `uc_core.ast`, and the preprocessor).
 
-## Unreleased
+## 0.5.0 — 2026-12-12
+
+### Added
+
+- Update the bundled C grammar and AST for additional declarations,
+  expressions, and statements, including `_Countof`, case ranges, and
+  declaration conditions.
+- Validate Unicode identifiers and normalize universal character names
+  in identifiers. Extend preprocessor handling of directives, token
+  pasting, and integer expressions.
 
 ### Fixed
 

@@ -55,6 +55,8 @@ class ResolvedType:
     is_signed: Optional[bool] = None
     is_const: bool = False
     is_volatile: bool = False
+    is_atomic: bool = False
+    bit_width: Optional[int] = None
     pointee: Optional["ResolvedType"] = None
     element: Optional["ResolvedType"] = None
     size_expr: Optional[object] = None
@@ -106,6 +108,7 @@ def resolve_base_type(decl_specs) -> ResolvedType:
     signed: Optional[bool] = None
     is_const = False
     is_volatile = False
+    is_atomic = False
     is_complex = False
     explicit: Optional[ResolvedType] = None
     for spec in decl_specs or []:
@@ -125,6 +128,8 @@ def resolve_base_type(decl_specs) -> ResolvedType:
                 is_const = True
             elif kw == "volatile" or kw.startswith("__volatile"):
                 is_volatile = True
+            elif kw == "_Atomic":
+                is_atomic = True
         elif isinstance(spec, ast.StorageClass):
             continue
         elif isinstance(spec, ast.TypedefNameSpec):
@@ -145,7 +150,11 @@ def resolve_base_type(decl_specs) -> ResolvedType:
         elif isinstance(spec, (ast.EnumDef, ast.EnumAnon, ast.EnumRef)):
             explicit = _resolve_enum_spec(spec)
         elif isinstance(spec, ast.BitIntSpec):
-            explicit = ResolvedType(kind="basic", name="int")
+            width = getattr(spec, "_resolved_width", None)
+            if width is None and isinstance(spec.width, ast.IntLiteral):
+                from ._const import int_value
+                width = int_value(spec.width)
+            explicit = ResolvedType(kind="basic", name="_BitInt", bit_width=width)
         elif isinstance(spec, (ast.TypeofExpr, ast.TypeofUnqualExpr)):
             # `typeof(expr)` / `__typeof__(expr)` as a type specifier.
             # We can't resolve the operand's type here (no symbol
@@ -162,8 +171,11 @@ def resolve_base_type(decl_specs) -> ResolvedType:
     if explicit is None:
         name = _reduce_type_keywords(type_keywords)
         explicit = ResolvedType(kind="basic", name=name, is_signed=signed)
+    elif explicit.name == "_BitInt" and explicit.is_signed is None:
+        explicit.is_signed = signed is not False
     explicit.is_const = explicit.is_const or is_const
     explicit.is_volatile = explicit.is_volatile or is_volatile
+    explicit.is_atomic = explicit.is_atomic or is_atomic
     if is_complex and explicit.kind == "basic":
         # _Complex T is laid out as two T's; codegen treats it as a
         # struct-like with .base_type giving the element type name.
@@ -539,6 +551,8 @@ def iter_var_decls(declaration):
 
 def decode_string_literal(text: str) -> str:
     """Decode a STRING_LIT source token to the bytes its content represents."""
+    from ._const import delimited_escape
+
     if text.startswith("u8"):
         text = text[2:]
     elif text.startswith(("u", "U", "L")):
@@ -560,6 +574,12 @@ def decode_string_literal(text: str) -> str:
     while i < n:
         if body[i] == "\\" and i + 1 < n:
             nxt = body[i + 1]
+            if nxt in "xo" and body[i + 2:i + 3] == "{":
+                escape = delimited_escape(body, i)
+                if escape is not None:
+                    value, i = escape
+                    out.append(chr(value & 0xFF))
+                    continue
             # Hex escape: `\x` then 1+ hex digits (C consumes them all;
             # truncate to a byte, matching gcc for char strings).
             if nxt in ("x", "X"):

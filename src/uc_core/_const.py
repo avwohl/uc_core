@@ -10,6 +10,8 @@ go through :func:`make_int_lit` (which synthesises a fake Token).
 
 from __future__ import annotations
 
+import re
+
 from . import ast
 
 
@@ -40,6 +42,8 @@ def int_value(lit) -> int:
         return int(text[2:], 16) if len(text) > 2 else 0
     if text.startswith(("0b", "0B")):
         return int(text[2:], 2) if len(text) > 2 else 0
+    if text.startswith(("0o", "0O")):
+        return int(text[2:], 8)
     if text.startswith("0") and len(text) > 1 and all(c in "01234567" for c in text[1:]):
         return int(text, 8)
     return int(text) if text else 0
@@ -123,6 +127,18 @@ def float_is_long(lit) -> bool:
     return any(c in "lL" for c in text)
 
 
+_DELIMITED_ESCAPE = re.compile(r"\\(?:x\{([0-9a-fA-F]+)\}|o\{([0-7]+)\})")
+
+
+def delimited_escape(body, start):
+    """Return the value and end of a delimited hex or octal escape."""
+    match = _DELIMITED_ESCAPE.match(body, start)
+    if match is None:
+        return None
+    hex_digits, octal_digits = match.groups()
+    return (int(hex_digits, 16) if hex_digits else int(octal_digits, 8), match.end())
+
+
 def char_value(lit) -> int:
     """Decode a ``CharLiteral`` to its integer value.
 
@@ -168,6 +184,12 @@ def char_value(lit) -> int:
                 out.append(esc[nxt])
                 i += 2
                 continue
+            if nxt in "xo" and body[i + 2:i + 3] == "{":
+                escape = delimited_escape(body, i)
+                if escape is not None:
+                    value, i = escape
+                    out.append(value & cmask)
+                    continue
             if nxt == "x":
                 j = i + 2
                 hex_digits = "0123456789abcdefABCDEF"

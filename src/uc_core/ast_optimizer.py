@@ -595,7 +595,7 @@ class ASTOptimizer:
     def _fold_ternary(self, expr: ast.TernaryOp) -> ast.Expression:
         """Constant condition folding; the three operands are optimised.
         A back end that knows the types of the branches may refuse."""
-        if isinstance(expr.condition, ast.IntLiteral):
+        if expr.true_expr is not None and isinstance(expr.condition, ast.IntLiteral):
             self._stat("ternary_fold")
             self._changed = True
             return expr.true_expr if _iv(expr.condition) != 0 else expr.false_expr

@@ -1118,8 +1118,15 @@ def _strip_enum_fixed_types(source: str, filename: str):
                 j += 1
             if j < n and toks[j].kind is K.COLON:
                 m = j + 1
-                while m < n and toks[m].kind not in (
-                        K.LBRACE, K.SEMI, K.COMMA, K.RPAREN, K.ASSIGN):
+                depth = 0
+                while m < n:
+                    kind = toks[m].kind
+                    if depth == 0 and kind in (K.LBRACE, K.SEMI, K.COMMA, K.RPAREN, K.ASSIGN):
+                        break
+                    if kind is K.LPAREN:
+                        depth += 1
+                    elif kind is K.RPAREN:
+                        depth -= 1
                     m += 1
                 words = toks[j + 1:m]
                 after = toks[m].kind if m < n else None
@@ -1486,8 +1493,8 @@ def _make_typedef_filter(seed_typedefs: set[str] | None,
     # namespaces. Tag/member contexts suppress but DON'T shadow.
     _SUPPRESS_PREV = _TYPESPEC_PREV | frozenset({
         K.KW_STRUCT, K.KW_UNION, K.KW_ENUM, K.DOT, K.ARROW,
-        # a label has its own namespace: ``goto s;`` with ``s`` a typedef
-        K.KW_GOTO,
+        # Labels have their own namespace in goto and named jumps.
+        K.KW_GOTO, K.KW_BREAK, K.KW_CONTINUE,
     })
     # Tokens that, while a type specifier is "open", continue the
     # declarator *prefix* (pointers / type-qualifiers / extra spec
@@ -1730,6 +1737,7 @@ def parse(
     strict_unsupported: bool = False,
     unsupported_message: str = _DEFAULT_UNSUPPORTED_MESSAGE,
     strict_allow: frozenset | set = frozenset(),
+    allow_c2y: bool = False,
 ) -> ast.TranslationUnit:
     """Parse already-preprocessed C source into a typed AST.
 
@@ -1756,6 +1764,10 @@ def parse(
     preprocessed text, header text included, so shipped headers must
     not use refused markers.
 
+    ``allow_c2y=True`` enables draft C2y syntax for supporting backends,
+    including the array-count operator, range labels, named jumps, and
+    generic selections with a type operand.
+
     ``seed_typedefs`` pre-populates the typedef tracker with names a
     host knows about from system headers it processed out-of-band
     (``FILE``, ``size_t``, ``jmp_buf``, …); the parser-time hook adds
@@ -1772,6 +1784,8 @@ def parse(
     # interpreter limit so non-trivial TUs don't overflow.
     if sys.getrecursionlimit() < 50_000:
         sys.setrecursionlimit(50_000)
+    from .unicode_identifiers import expand_ucns, mangle_source
+    source = mangle_source(expand_ucns(source))
     # Record `__attribute__((packed))` targets BEFORE `_strip_attributes`
     # erases them. Two source-text shapes recognised: a named struct
     # (`struct foo { ... } __attribute__((packed));`) is keyed by the
@@ -1841,6 +1855,49 @@ def parse(
         unit = c23_parser.parse(
             rewritten, filename=filename, hooks=hooks, token_filter=filter_
         )
+    if not allow_c2y and (
+        "_Countof" in pre or "_Generic" in pre or ("case" in pre and "..." in pre)
+        or "static_assert" in pre or "_Static_assert" in pre
+        or ("?" in pre and ":" in pre)
+        or ("if" in pre or "switch" in pre) and re.search(r"\b(?:if|switch)\b", pre)
+        or re.search(r"\b(?:break|continue)(?:\s|/\*.*?\*/|//[^\n]*\n)+[A-Za-z_]",
+                     pre, re.DOTALL)
+    ):
+        from .volatility import children
+
+        constructs = {
+            ast.CountofExpr: "_Countof", ast.CountofType: "_Countof",
+            ast.CaseRange: "case range", ast.NamedBreakStmt: "named break",
+            ast.NamedContinueStmt: "named continue",
+            getattr(ast, "SelectionHeader", None): "selection declaration",
+            getattr(ast, "SelectionDecl", None): "selection declaration",
+        }
+        pending = [unit]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, ast.CompoundStmt):
+                for j, item in enumerate(node.items):
+                    if isinstance(item, ast.ExpressionStmt) and isinstance(
+                            item.expr, ast.StaticAssertExpr):
+                        assertion = item.expr
+                        if assertion.message is None:
+                            item = ast.StaticAssert(condition=assertion.condition, pos=item.pos)
+                        else:
+                            item = ast.StaticAssertWithMessage(
+                                condition=assertion.condition, message=assertion.message, pos=item.pos)
+                        node.items[j] = item
+            name = constructs.get(type(node))
+            if isinstance(node, ast.StaticAssertExpr):
+                name = "static_assert expression"
+            if isinstance(node, ast.TernaryOp) and node.true_expr is None:
+                name = "omitted-middle conditional"
+            if isinstance(node, ast.GenericSelection) and isinstance(
+                    node.controlling_expr, (ast.TypeName, ast.TypeNameWithDeclarator)):
+                name = "_Generic type operand"
+            if name is not None:
+                raise UnsupportedConstructError(
+                    filename, node.pos.start_line, name, f"{name} requires C2y support")
+            pending.extend(children(node, skip_params=False))
     # Attach the set of names that had `__attribute__((vector_size(N)))`
     # rewritten away — downstream consumers (uc386 codegen) read this
     # to flip the GCC is_vector flag on the resolved ArrayType.

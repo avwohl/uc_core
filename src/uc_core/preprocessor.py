@@ -18,6 +18,19 @@ import os
 from dataclasses import dataclass, field
 from typing import Optional
 from datetime import datetime
+from functools import lru_cache
+
+from .unicode_identifiers import (
+    ASCII_IDENTIFIER, continuation_pattern, expand_ucns, identifier_pattern,
+)
+
+
+_C_ATTRIBUTE_VERSIONS = {
+    "deprecated": "201904", "fallthrough": "201910",
+    "maybe_unused": "202106", "nodiscard": "202003",
+    "noreturn": "202202", "_Noreturn": "202202",
+    "reproducible": "202207", "unsequenced": "202207",
+}
 
 
 @dataclass
@@ -108,6 +121,7 @@ class Preprocessor:
         # turns each `_Pragma("x")` into a `#pragma x` line: the text of
         # a `-E` run.  Off for a compile; a pragma is then only recorded.
         self.keep_pragmas = False
+        self.consume_pragma_operators = False
         self._included_map: Optional[list] = None
         self._included_breaks: Optional[dict] = None
 
@@ -121,6 +135,12 @@ class Preprocessor:
         # Standard C macros
         self.macros["__STDC__"] = Macro("__STDC__", body="1", is_predefined=True)
         self.macros["__STDC_VERSION__"] = Macro("__STDC_VERSION__", body="202311L", is_predefined=True)
+        # Conditional queries are evaluated by _evaluate_condition. The
+        # self-reference also makes #ifdef and defined() recognize the operator.
+        self.macros["__has_include"] = Macro(
+            "__has_include", body="__has_include", is_predefined=True)
+        self.macros["__has_c_attribute"] = Macro(
+            "__has_c_attribute", body="__has_c_attribute", is_predefined=True)
 
         # GCC's ``__builtin_offsetof(type, member)`` is the underlying
         # form of the C ``offsetof`` macro from <stddef.h>. Some torture
@@ -173,7 +193,8 @@ class Preprocessor:
         self.macros["__TIME_INT__"] = Macro("__TIME_INT__", body=time_int, is_predefined=True)
 
     @staticmethod
-    def _strip_comments(source: str, removed: "list | None" = None) -> str:
+    def _strip_comments(source: str, removed: "list | None" = None,
+                        filename: str = "<input>") -> str:
         """Replace /* ... */ and // ... comments with whitespace.
 
         Block comments → space (preserving embedded newlines so line
@@ -232,11 +253,8 @@ class Preprocessor:
             if c == '/' and i + 1 < n and source[i + 1] == '*':
                 j = source.find('*/', i + 2)
                 if j < 0:
-                    # Unterminated block comment — preserve newlines
-                    # so error messages still report sensible lines.
-                    for ch in source[i:]:
-                        out.append('\n' if ch == '\n' else ' ')
-                    return ''.join(out)
+                    raise PreprocessorError("unterminated block comment",
+                                            filename, source.count('\n', 0, i) + 1)
                 # Replace with a single space, but keep any newlines
                 # that were in the comment so line numbering matches.
                 # Exception: `\\\n` is line-spliced away by phase 2
@@ -300,7 +318,7 @@ class Preprocessor:
         # Strip comments up front so multi-line /* */ blocks don't
         # leak macro-expansion into their interior on subsequent lines.
         removed: list = []
-        source = self._strip_comments(source, removed)
+        source = self._strip_comments(source, removed, filename)
         phys = lambda idx: idx + 1 + bisect.bisect_left(removed, idx)  # noqa: E731
 
         lines = source.split('\n')
@@ -327,6 +345,10 @@ class Preprocessor:
                 line = line[:-1] + lines[i + 1]
                 starts.append((len(line) - len(lines[i + 1]), phys(i + 1)))
                 i += 1
+            try:
+                line = expand_ucns(line)
+            except ValueError as error:
+                raise PreprocessorError(str(error), self.current_file, self.current_line) from error
 
             # Save current_line before processing directive (it may change via #line)
             old_line = self.current_line
@@ -465,13 +487,18 @@ class Preprocessor:
         each `_Pragma("x")` operator becomes a `#pragma x` line (C23
         6.10.10: the string is un-escaped: `\\"` to `"`, `\\\\` to `\\`)."""
         expanded = self._expand_macros(line)
-        if not self.keep_pragmas or '_Pragma' not in expanded:
+        if (not self.keep_pragmas and not self.consume_pragma_operators
+                or '_Pragma' not in expanded):
             return expanded
 
         def op(m):
             if m.group(2) is None:
                 return m.group(0)
             text = re.sub(r'\\(["\\])', r'\1', m.group(2))
+            if self.consume_pragma_operators:
+                self._process_pragma(text)
+            if not self.keep_pragmas:
+                return re.sub(r'[^\n]', ' ', m.group(0))
             if re.match(r'(once\b|(push|pop)_macro\b)', text.strip()):
                 return ''       # the host consumes these
             return '\n#pragma ' + text + '\n'
@@ -535,7 +562,7 @@ class Preprocessor:
         the file looking for a matching paren.
         """
         import re
-        for m in re.finditer(r'[a-zA-Z_]\w*', text):
+        for m in re.finditer(identifier_pattern(text), text):
             name = m.group()
             if self._calls_function_macro(name):
                 # Found a function-like macro - check if parens are unclosed
@@ -608,7 +635,7 @@ class Preprocessor:
 
         # Strip comments up front (see preprocess() — same reason).
         removed: list = []
-        source = self._strip_comments(source, removed)
+        source = self._strip_comments(source, removed, filename)
         phys = lambda idx: idx + 1 + bisect.bisect_left(removed, idx)  # noqa: E731
 
         lines = source.split('\n')
@@ -634,6 +661,10 @@ class Preprocessor:
 
             old_line = self.current_line
             file_now = self.current_file
+            try:
+                line = expand_ucns(line)
+            except ValueError as error:
+                raise PreprocessorError(str(error), file_now, old_line) from error
 
             # Check if this is a preprocessor directive
             stripped = line.lstrip()
@@ -713,7 +744,8 @@ class Preprocessor:
         args = match.group(2)
 
         # Conditional directives are always processed (to track nesting)
-        if name in ('if', 'ifdef', 'ifndef', 'elif', 'else', 'endif'):
+        if name in ('if', 'ifdef', 'ifndef', 'elif', 'elifdef', 'elifndef',
+                    'else', 'endif'):
             return self._process_conditional(name, args)
 
         # Other directives only processed if active
@@ -722,6 +754,8 @@ class Preprocessor:
 
         if name == 'include':
             return self._process_include(args)
+        elif name == 'embed':
+            return self._process_embed(args)
         elif name == 'include_next':
             # GCC/Clang extension: start the include search AFTER the
             # directory containing the file that issued the directive.
@@ -867,6 +901,68 @@ class Preprocessor:
                     return os.path.abspath(os.path.join(path, entry))
         return None
 
+    def _process_embed(self, args: str) -> str:
+        """Replace a C23 resource directive with its comma-separated bytes."""
+        header = r'\s*(?:"([^"]+)"|<([^>]+)>)'
+        match = re.match(header, args)
+        if match is None:
+            args = self._expand_macros(args)
+            match = re.match(header, args)
+        if match is None:
+            raise PreprocessorError("Expected a resource name after #embed",
+                                    self.current_file, self.current_line)
+        quoted, angled = match.groups()
+        search_paths = self.include_paths
+        if quoted is not None:
+            search_paths = [os.path.dirname(self.current_file), *search_paths]
+
+        parameters = {}
+        tail = self._expand_macros(args[match.end():]).strip()
+        while tail:
+            param = re.match(r'[A-Za-z_]\w*', tail)
+            if param is None:
+                raise PreprocessorError("Expected an #embed parameter",
+                                        self.current_file, self.current_line)
+            name = param.group(0)
+            if name.startswith('__') and name.endswith('__'):
+                name = name[2:-2]
+            if name not in ('limit', 'prefix', 'suffix', 'if_empty'):
+                raise PreprocessorError(f"Unknown #embed parameter: {name}",
+                                        self.current_file, self.current_line)
+            if name in parameters:
+                raise PreprocessorError(f"Duplicate #embed parameter: {name}",
+                                        self.current_file, self.current_line)
+            parsed = self._parse_macro_args(tail, param.end())
+            if parsed is None:
+                raise PreprocessorError(f"Expected parentheses after #embed {name}",
+                                        self.current_file, self.current_line)
+            _, end = parsed
+            parameters[name] = ','.join(self._raw_args)
+            tail = tail[end:].strip()
+
+        limit = None
+        if 'limit' in parameters:
+            limit = self._evaluate_pp_expression(parameters['limit'])
+            if not isinstance(limit, int) or limit < 0:
+                raise PreprocessorError("#embed limit requires a nonnegative integer",
+                                        self.current_file, self.current_line)
+
+        filename = quoted or angled
+        path = self._search_for_include(filename, search_paths)
+        if path is None:
+            raise PreprocessorError(f"Cannot find embed resource: {filename}",
+                                    self.current_file, self.current_line)
+        try:
+            with open(path, 'rb') as resource:
+                data = resource.read() if limit is None else resource.read(limit)
+        except (OSError, OverflowError) as exc:
+            raise PreprocessorError(f"Cannot read embed resource {filename}: {exc}",
+                                    self.current_file, self.current_line) from exc
+        if not data:
+            return parameters.get('if_empty', '')
+        return ' '.join((parameters.get('prefix', ''), ','.join(map(str, data)),
+                         parameters.get('suffix', '')))
+
     def _has_include_file(self, args: str, *,
                           skip_current_dir: bool = False) -> bool:
         """Back the `__has_include(<h>)` / `__has_include("h")` operator
@@ -914,20 +1010,18 @@ class Preprocessor:
     def _expand_has_include(self, expr: str) -> str:
         """Replace `__has_include(...)` / `__has_include_next(...)` in a
         `#if`/`#elif` expression with `1` or `0` based on whether the
-        named header resolves. Must run BEFORE macro expansion (the
-        `<h>` / `"h"` header-name argument is not macro-expanded) and
-        before the generic `IDENT(...)->0` elision in
-        `_evaluate_condition`."""
+        named header resolves. Scan before macro expansion to protect
+        literal header names, and again afterwards for macro operands."""
         # `__has_include_next` first (the longer name) so the
         # `__has_include` pattern doesn't match its prefix.
         expr = re.sub(
-            r'__has_include_next\s*\(\s*(<[^>]*>|"[^"]*")\s*\)',
+            r'\b__has_include_next\s*\(\s*(<[^>]*>|"[^"]*")\s*\)',
             lambda m: '1' if self._has_include_file(
                 m.group(1), skip_current_dir=True) else '0',
             expr,
         )
         expr = re.sub(
-            r'__has_include\s*\(\s*(<[^>]*>|"[^"]*")\s*\)',
+            r'\b__has_include\s*\(\s*(<[^>]*>|"[^"]*")\s*\)',
             lambda m: '1' if self._has_include_file(m.group(1)) else '0',
             expr,
         )
@@ -987,7 +1081,8 @@ class Preprocessor:
         # Check for function-like macro: NAME(params)
         # Note: In C, the ( must immediately follow the name with NO whitespace
         # for it to be a function-like macro. #define FOO (x) is object-like with value "(x)"
-        match = re.match(r'(\w+)\(\s*([^)]*)\s*\)\s*(.*)', args)
+        ident = identifier_pattern(args)
+        match = re.match(rf'({ident})\(\s*([^)]*)\s*\)\s*(.*)', args)
         if match:
             name = match.group(1)
             params_str = match.group(2).strip()
@@ -1011,7 +1106,7 @@ class Preprocessor:
             self.macros[name] = Macro(name, params=params, body=body, is_variadic=is_variadic)
         else:
             # Object-like macro: NAME or NAME value
-            match = re.match(r'(\w+)\s*(.*)', args)
+            match = re.match(rf'({ident})\s*(.*)', args)
             if match:
                 name = match.group(1)
                 body = match.group(2).strip()
@@ -1025,7 +1120,7 @@ class Preprocessor:
     def _process_undef(self, args: str) -> None:
         """Process #undef directive."""
         name = args.strip()
-        if not name or not re.match(r'^\w+$', name):
+        if not re.fullmatch(identifier_pattern(name), name):
             raise PreprocessorError(f"Invalid macro name: {name}",
                                    self.current_file, self.current_line)
         if name in self.macros and (not self.macros[name].is_predefined
@@ -1064,12 +1159,12 @@ class Preprocessor:
             self.state.seen_else.append(False)
             self.state.any_taken.append(self.state.condition_stack[-1])
 
-        elif directive == 'elif':
+        elif directive in ('elif', 'elifdef', 'elifndef'):
             if not self.state.condition_stack:
-                raise PreprocessorError("#elif without #if",
+                raise PreprocessorError(f"#{directive} without #if",
                                        self.current_file, self.current_line)
             if self.state.seen_else[-1]:
-                raise PreprocessorError("#elif after #else",
+                raise PreprocessorError(f"#{directive} after #else",
                                        self.current_file, self.current_line)
 
             self.state.condition_stack.pop()
@@ -1079,7 +1174,14 @@ class Preprocessor:
                 or all(self.state.condition_stack)
             )
             if not already and outer_active:
-                result = self._evaluate_condition(args)
+                if directive == 'elif':
+                    result = self._evaluate_condition(args)
+                else:
+                    name = args.strip()
+                    if not re.fullmatch(r'[A-Za-z_]\w*', name):
+                        raise PreprocessorError(f"#{directive} requires an identifier",
+                                                self.current_file, self.current_line)
+                    result = (name in self.macros) == (directive == 'elifdef')
                 self.state.condition_stack.append(result)
                 if result:
                     self.state.any_taken[-1] = True
@@ -1120,6 +1222,19 @@ class Preprocessor:
 
     def _evaluate_condition(self, expr: str) -> bool:
         """Evaluate a preprocessor condition expression."""
+        return bool(self._evaluate_pp_expression(expr))
+
+    @staticmethod
+    def _c_attribute_version(match):
+        name, scoped = match.groups()
+        if scoped is not None:
+            return "0"
+        if len(name) > 4 and name.startswith("__") and name.endswith("__"):
+            name = name[2:-2]
+        return _C_ATTRIBUTE_VERSIONS.get(name, "0")
+
+    def _evaluate_pp_expression(self, expr: str):
+        """Evaluate the expression shared by #if and #embed limit."""
         expr = expr.strip()
         if not expr:
             raise PreprocessorError("Empty condition in #if",
@@ -1146,6 +1261,16 @@ class Preprocessor:
 
         # Expand macros in the expression
         expr = self._expand_macros(expr)
+        expr = self._expand_has_include(expr)
+        expr = re.sub(
+            r'\b__has_c_attribute\s*\(\s*([A-Za-z_]\w*)'
+            r'(?:\s*::\s*([A-Za-z_]\w*))?\s*\)',
+            self._c_attribute_version, expr,
+        )
+        if '"' in expr and any(kind == "lit" and token.lstrip("LuU8").startswith('"')
+                               for kind, token in self._pp_tokens(expr)):
+            raise PreprocessorError("string literal in preprocessor integer expression",
+                                    self.current_file, self.current_line)
 
         # Replace character literals (`'x'`, `L'x'`, `'\400'`, `'\xff'`,
         # etc.) with their integer values so Python can evaluate them.
@@ -1167,6 +1292,11 @@ class Preprocessor:
                 if esc == "f": return "12"
                 if esc == "v": return "11"
                 if esc == "?": return "63"
+                if esc.startswith(("x{", "o{")):
+                    from ._const import delimited_escape
+                    escape = delimited_escape(body, 0)
+                    if escape is not None and escape[1] == len(body):
+                        return str(escape[0])
                 if esc.startswith("x"):
                     return str(int(esc[1:], 16))
                 if esc[0].isdigit():
@@ -1185,20 +1315,23 @@ class Preprocessor:
         # Replace remaining identifiers with 0 (undefined macros)
         # First handle function-like calls on undefined macros: IDENT(...) -> 0
         # This prevents "0(args)" which Python can't evaluate
+        ident = identifier_pattern(expr)
+        cont = continuation_pattern(expr)
         while True:
-            new_expr = re.sub(r'\b[a-zA-Z_]\w*\s*\([^()]*\)', '0', expr)
+            new_expr = re.sub(rf'(?<!{cont}){ident}\s*\([^()]*\)', '0', expr)
             if new_expr == expr:
                 break
             expr = new_expr
         # Then replace any remaining simple identifiers
-        expr = re.sub(r'\b[a-zA-Z_]\w*\b', '0', expr)
+        expr = re.sub(rf'(?<!{cont}){ident}', '0', expr)
 
         # Strip C integer suffixes (L, U, LL, UL, ULL, etc.) before eval.
         # Covers both decimal (`42UL`) and hex (`0x80U`) literals — lwIP's
         # debug.h uses `0x00U` / `0x80U` etc. and the regex below would
         # otherwise leave the suffix in place since `\b\d+` doesn't span
         # the `0x` prefix.
-        expr = re.sub(r'\b(0[xX][0-9a-fA-F]+|\d+)[UuLl]+\b', r'\1', expr)
+        expr = re.sub(r'\b(0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+|\d+)[UuLl]+\b',
+                      r'\1', expr)
 
         # Evaluate the expression
         try:
@@ -1216,8 +1349,7 @@ class Preprocessor:
             # Convert C ternary (cond ? then : else) to Python (then if cond else else)
             expr = self._convert_ternary(expr)
 
-            result = eval(expr, {"__builtins__": {}}, {})
-            return bool(result)
+            return eval(expr, {"__builtins__": {}}, {})
         except Exception as e:
             raise PreprocessorError(f"Invalid condition expression: {expr} ({e})",
                                    self.current_file, self.current_line)
@@ -1448,14 +1580,15 @@ class Preprocessor:
     def _expand_defined(self, expr: str) -> str:
         """Expand defined() operator in expression."""
         # defined(NAME)
+        ident = identifier_pattern(expr)
         expr = re.sub(
-            r'\bdefined\s*\(\s*(\w+)\s*\)',
+            rf'\bdefined\s*\(\s*({ident})\s*\)',
             lambda m: '1' if m.group(1) in self.macros else '0',
             expr
         )
         # defined NAME
         expr = re.sub(
-            r'\bdefined\s+(\w+)',
+            rf'\bdefined\s+({ident})',
             lambda m: '1' if m.group(1) in self.macros else '0',
             expr
         )
@@ -1550,6 +1683,7 @@ class Preprocessor:
         """Single pass of macro expansion."""
         result = []
         i = 0
+        identifier = re.compile(identifier_pattern(text))
 
         while i < len(text):
             # Skip blue-paint sentinels: `\x01<name>\x02` is a previously-
@@ -1662,10 +1796,10 @@ class Preprocessor:
                 continue
 
             # Look for identifier
-            match = re.match(r'[a-zA-Z_]\w*', text[i:])
+            match = identifier.match(text, i)
             if match:
                 name = match.group()
-                end = i + len(name)
+                end = match.end()
 
                 if name in self.macros and name not in self.expanding:
                     macro = self.macros[name]
@@ -1739,8 +1873,7 @@ class Preprocessor:
         """`expanded` ends with the name of a function-like macro and a
         token that is not `(` follows in `rest`: the name is not a call
         (`obj EMPTY (4)` with `#define obj g`).  Mark the name."""
-        m = re.search(r'(?<![\w.\x01\x02\x03])([A-Za-z_]\w*)([ \t\n\r]*)$',
-                      expanded)
+        m = self._trailing_identifier(expanded, spaces=True)
         if not m:
             return expanded
         mac = self.macros.get(m.group(1))
@@ -1755,7 +1888,7 @@ class Preprocessor:
     def _trailing_call_name(self, expanded: str, rest: str) -> str:
         """The name of a function-like macro that ends `expanded` when
         `rest` goes on with `(`; else an empty string."""
-        m = re.search(r'(?<![\w.\x01\x02\x03])([A-Za-z_]\w*)$', expanded)
+        m = self._trailing_identifier(expanded)
         if not m:
             return ''
         mac = self.macros.get(m.group(1))
@@ -1767,12 +1900,20 @@ class Preprocessor:
         return m.group(1)
 
     @staticmethod
+    def _trailing_identifier(text, spaces=False):
+        ident = identifier_pattern(text)
+        cont = continuation_pattern(text)
+        tail = r"([ \t\n\r]*)" if spaces else ""
+        return re.search(rf"(?<!{cont})(?<![.\x01\x02\x03])({ident}){tail}$", text)
+
+    @staticmethod
     def _paint(text: str, name: str) -> str:
         """Mark each mention of `name` in `text` so that the rescan
         does not expand the mention again."""
         if name not in text:
             return text
-        return re.sub(rf'(?<![\w\x01\x03]){re.escape(name)}(?![\w\x02])',
+        cont = continuation_pattern(text)
+        return re.sub(rf'(?<!{cont})(?<![\x01\x03]){re.escape(name)}(?!{cont}|\x02)',
                       f'\x01{name}\x02', text)
 
     def _parse_macro_args(self, text: str, start: int) -> Optional[tuple[list[str], int]]:
@@ -1921,11 +2062,18 @@ class Preprocessor:
         re.VERBOSE | re.DOTALL)
 
     @classmethod
+    @lru_cache(maxsize=1)
+    def _unicode_pp_tokens(cls):
+        return re.compile(cls._PP_TOKEN.pattern.replace(
+            ASCII_IDENTIFIER, identifier_pattern("é")), cls._PP_TOKEN.flags)
+
+    @classmethod
     def _pp_tokens(cls, text: str) -> list:
         """Split text into (kind, text) preprocessing tokens.  A run of
         white space or a comment is one ('ws', ' ') token."""
         out = []
-        for m in cls._PP_TOKEN.finditer(text):
+        pattern = cls._PP_TOKEN if text.isascii() else cls._unicode_pp_tokens()
+        for m in pattern.finditer(text):
             kind = m.lastgroup
             if kind == 'ws':
                 if out and out[-1][0] == 'ws':
@@ -2049,8 +2197,7 @@ class Preprocessor:
         out = subst(toks)
         return self._paste_tokens(out)
 
-    @staticmethod
-    def _paste_tokens(out: list) -> str:
+    def _paste_tokens(self, out: list) -> str:
         """Apply every `##` (left to right), drop placemarkers and join."""
         i = 0
         while i < len(out):
@@ -2091,8 +2238,13 @@ class Preprocessor:
                         lt = ('id', lt[1].strip('\x01\x02\x03'))
                     if rt[0] == 'sent':
                         rt = ('id', rt[1].strip('\x01\x02\x03'))
-                    new = ('id' if lt[0] in ('id', 'num') else 'other',
-                           lt[1] + rt[1])
+                    joined = lt[1] + rt[1]
+                    if "\\" in joined and re.search(
+                            r"\\(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|u\{[0-9a-fA-F]+\})",
+                            joined):
+                        raise PreprocessorError("token pasting cannot form a universal character name",
+                                                self.current_file, self.current_line)
+                    new = ('id' if lt[0] in ('id', 'num') else 'other', joined)
                 out[l:r + 1] = [new]
             i = l
         # Join.  Two tokens that were separate must not fuse into one

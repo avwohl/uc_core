@@ -19,6 +19,19 @@ TOK = re.compile(
 HOST = shutil.which("cc")
 
 
+def test_c_attribute_queries():
+    source = """
+#define ATTR __nodiscard__
+#if defined(__has_c_attribute) && __has_c_attribute(ATTR) == 202003L
+standard
+#endif
+#if __has_c_attribute(custom::nodiscard) || __has_c_attribute(unknown)
+unexpected
+#endif
+"""
+    assert Preprocessor().preprocess(source).strip() == "standard"
+
+
 def toks(text):
     return TOK.findall(text)
 
@@ -204,3 +217,46 @@ def test_pragma_operator_once_and_push_macro_leave_e_text():
            '_Pragma("pop_macro(\\"X\\")") _Pragma("omp parallel") int a;\n')
     got = [ln.strip() for ln in _e_text(src, True).split("\n") if ln.strip()]
     assert got == ["#pragma omp parallel", "int a;"]
+
+
+def test_pragma_operator_is_consumed_by_an_opted_in_compiler():
+    pp = Preprocessor()
+    pp.consume_pragma_operators = True
+    source = '#define DO(x) _Pragma(#x)\nDO(uc80 keep f) int f;'
+    assert toks(pp.preprocess(source, "t.c")) == ["int", "f", ";"]
+    assert pp.target_pragmas == [("keep", ["f"], "t.c", 2)]
+
+
+def test_c23_header_queries_and_elifdef(tmp_path):
+    (tmp_path / "present.h").touch()
+    source = r"""
+#define HEADER "present.h"
+#if 0
+#elifdef __has_include
+#if __has_include(HEADER) && !__has_include("absent.h")
+found
+#endif
+#elifndef MISSING
+already_taken
+#endif
+#if 0
+#elifndef MISSING
+not_defined
+#elif 1
+already_taken_again
+#endif
+"""
+    assert toks(preprocess(source, str(tmp_path / "t.c"))) == [
+        "found", "not_defined"]
+
+
+def test_embed_with_parameters(tmp_path):
+    (tmp_path / "bytes.bin").write_bytes(bytes([0, 255, 128, 42]))
+    source = r"""
+#define RESOURCE "bytes.bin"
+#define COUNT 1
+#embed RESOURCE limit(COUNT + 2) prefix(17,) suffix(,18)
+#embed "bytes.bin" __limit__(0) if_empty(42, 7)
+"""
+    assert toks(preprocess(source, str(tmp_path / "t.c"))) == toks(
+        "17,0,255,128,18 42,7")

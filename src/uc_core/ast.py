@@ -279,6 +279,7 @@ def resolved_to_legacy(rt):
             is_signed=rt.is_signed,
             is_const=rt.is_const,
             is_volatile=rt.is_volatile,
+            bit_width=rt.bit_width,
         )
     if rt.kind == "pointer":
         return _lt.PointerType(
