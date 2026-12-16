@@ -10,6 +10,8 @@ Shared C23 frontend and AST-level optimizer for the `uc80` (Z80/CP/M) and
 - **AST** — node definitions shared across backends
 - **AST optimizer** — target-independent expression simplification, constant
   folding, strength reduction, dead-code elimination at the AST level
+- **Loop IR** — typed SSA for pure integer recurrences with bounded induction
+  analysis and symbolic verification of feedback shifts
 - **Backend protocol** — the contract a target backend must implement
 
 ## Targets using uc_core
