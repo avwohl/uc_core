@@ -6,6 +6,18 @@ All notable changes to uc_core land here. Format follows
 surface (the `uc_core` Python API, the AST node shapes re-exported from
 `uc_core.ast`, and the preprocessor).
 
+## 0.6.0 — 2026-12-19
+
+- Share the rules for integer literals, promotions and arithmetic conversions
+  between the optimizer and the code generators. Use the target type widths.
+- Share the analysis of calls, addresses, stores, ranges and loops.
+  Each target supplies its own costs and selects the optional passes.
+- Use a typed representation to prove how a bounded integer loop updates
+  its variables. Each target selects the instructions for the loop.
+- Check the type of a temporary variable that holds masked bits in a loop.
+  Preserve the value that the C assignment stores.
+- Check resolved structure members in casts for floating-point types.
+
 ## 0.5.0 — 2026-12-12
 
 ### Added

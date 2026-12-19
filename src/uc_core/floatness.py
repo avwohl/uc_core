@@ -217,7 +217,11 @@ class FloatInfo:
                 if self.specs_float(n.decl_specs or []):
                     flt.update(declared_names(n.declarator))
             elif cls == "StructMember":
-                if self.specs_float(n.decl_specs or []):
+                # Casts can contain resolved members with a type and a name.
+                if hasattr(n, "member_type"):
+                    if n.name and self.specs_float(n.member_type):
+                        self.fields.add(n.name)
+                elif self.specs_float(n.decl_specs or []):
                     for d in n.declarators or []:
                         self.fields.update(declared_names(d))
             stack.extend(reversed(list(children(n, skip_params=False))))

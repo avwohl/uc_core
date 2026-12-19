@@ -37,10 +37,12 @@ pip install -e .
 from uc_core.frontend import parse
 from uc_core.preprocessor import Preprocessor
 from uc_core.ast_optimizer import ASTOptimizer
+from uc_core.type_config import Z80_CPM
 from uc_core.backend import CodeGenerator  # Protocol
 
 # Target-specific predefined macros
 predefines = {
+    **Z80_CPM.predefined_macros(),
     "__UC80__": "1",
     "__Z80__": "1",
     "__CPM__": "1",
@@ -50,7 +52,8 @@ pp = Preprocessor(include_paths=["lib/include"], target_predefines=predefines)
 source = pp.preprocess(open("hello.c").read(), "hello.c")
 ast = parse(source, "hello.c")            # strict C23
 # ast = parse(source, "hello.c", kr_prepass=True)  # pre-ANSI sources
-ast = ASTOptimizer(opt_level=3).optimize(ast)
+optimizer = ASTOptimizer(opt_level=3, type_config=Z80_CPM)
+ast = optimizer.optimize(ast)
 
 # Backend is provided by the target package (uc80, uc386, ...)
 # It must implement uc_core.backend.CodeGenerator
@@ -60,6 +63,26 @@ The front-end is plox-driven: `uc_core/frontend.py` runs the lexer
 + LR(1) parser produced from `plox/examples/c23.plox` and lowers the
 parse tree into `uc_core/ast.py` dataclasses. The pre-built tables
 ship as `uc_core/data/c23.json`.
+
+### Shared optimizations
+
+Use the same `TypeConfig` for the preprocessor, the optimizer and the code
+generator. For the 386, use `WATCOM_FLAT32` and the 386 predefined macros.
+[`integer_types`](src/uc_core/integer_types.py) supplies the integer literal
+types, promotions and usual arithmetic conversions.
+
+[`passes.run`](src/uc_core/passes.py) accepts the tree, optimizer and set of
+optional passes. The default set for a new target can be empty. The caller
+can supply additional entry points in `roots` and protected functions in
+`skip`. The inliner needs a target cost function. The shared driver preserves
+external interfaces and declines units with opaque assembly.
+
+A backend with symbol and type information can use
+[`PassTypes`](src/uc_core/ast_ops.py) for address reuse, value ranges and
+loop motion. [Loop translation](src/uc_core/loop_lower.py) and
+[loop analysis](src/uc_core/loop_ir.py) prove an integer update. The target
+selects the instructions or a table and accounts for their cost. The backend
+allocates registers, applies the calling convention and optimizes the assembly.
 
 ### K&R / implicit-int compatibility (`kr_prepass`)
 

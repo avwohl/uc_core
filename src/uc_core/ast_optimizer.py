@@ -1,27 +1,11 @@
-"""AST-level expression optimizer for uc80.
+"""Shared, type-aware C expression, statement and loop optimizations."""
 
-Performs bottom-up transformations on expression nodes before codegen:
-- Constant folding (all integer widths: 16/32/64-bit)
-- Strength reduction (multiply/divide/modulo by power-of-2 → shifts/masks)
-- Algebraic simplifications (identity/zero/full-mask elements)
-- Dead code elimination (constant conditions, unreachable code)
-- Double negation / NOT elimination
-- Comparison simplifications (x == x → 1, etc.)
-- Idempotent boolean simplifications
-- Nested constant folding ((x + c1) + c2 → x + (c1+c2))
-- Multi-pass optimization until convergence
-
-Level 3 (-O3) adds:
-- Commutative normalization (canonical operand ordering)
-- Common subexpression elimination (CSE)
-- Copy propagation
-- Dead store elimination
-- Loop-invariant code motion
-- Loop unrolling (small constant-bound loops)
-"""
+from . import integer_types
+from .ast_ops import _fields, _is_node
+from .volatility import children
+from .codegen_helpers import function_name
 
 import copy
-import dataclasses
 from . import ast
 from . import _dcfast
 from ._const import int_value, int_flags, make_int_lit, char_value
@@ -175,7 +159,114 @@ def _expr_has_float(node) -> bool:
     return False
 
 
+# Conversion ranks of the types a literal or a folded result can have.
+_INT, _LONG, _LLONG = 1, 2, 3
+
+_FOLD_OPS = frozenset(("+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>",
+                       "==", "!=", "<", ">", "<=", ">="))
+
+
+def _has_declaration(node) -> bool:
+    """A declaration anywhere in the statement."""
+    stack = [node]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, list):
+            stack.extend(x)
+            continue
+        if isinstance(x, ast.Declaration):
+            return True
+        if not _is_node(x):
+            continue
+        for f in _fields(x):
+            v = getattr(x, f, None)
+            if v is not None and not isinstance(v, (str, int)):
+                stack.append(v)
+    return False
+
+
+def _has_type_use(node) -> bool:
+    """sizeof, typeof, _Generic, alignof or offsetof in the statement."""
+    stack = [node]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, list):
+            stack.extend(x)
+            continue
+        if not _is_node(x):
+            continue
+        if type(x).__name__ in ("SizeofExpr", "SizeofType", "AlignofType",
+                                "TypeofExpr", "TypeofType",
+                                "TypeofUnqualExpr", "GenericSelection",
+                                "_GenericSelection", "OffsetofExpr"):
+            return True
+        for f in _fields(x):
+            v = getattr(x, f, None)
+            if v is not None and not isinstance(v, (str, int)):
+                stack.append(v)
+    return False
+
+
+def _size_of_tree(node) -> tuple[int, bool]:
+    """(the number of nodes, whether a call is in the tree)."""
+    count = 0
+    calls = False
+    stack = [node]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, list):
+            stack.extend(x)
+            continue
+        if not _is_node(x):
+            continue
+        count += 1
+        if type(x).__name__ in ("Call", "CallNoArgs", "AsmStmt",
+                                "AsmDeclaration", "StmtExpr"):
+            calls = True
+        for f in _fields(x):
+            v = getattr(x, f, None)
+            if v is not None and not isinstance(v, (str, int)):
+                stack.append(v)
+    return count, calls
+
+
+def _subst_name(node, name: str, val: int, unsigned: bool):
+    """The tree with each use of the variable ``name`` replaced by the
+    literal ``val`` (an unsigned literal for an unsigned int)."""
+    if isinstance(node, ast.Identifier):
+        if _idname(node) == name:
+            return make_int_lit(val, unsigned=unsigned)
+        return node
+    if isinstance(node, list):
+        for i, x in enumerate(node):
+            node[i] = _subst_name(x, name, val, unsigned)
+        return node
+    if _is_node(node):
+        for f in _fields(node):
+            v = getattr(node, f, None)
+            if v is None or isinstance(v, (str, int)):
+                continue
+            new = _subst_name(v, name, val, unsigned)
+            if new is not v:
+                setattr(node, f, new)
+    return node
+
+
+_FLOW_NODES = (ast.BreakStmt, ast.ContinueStmt, ast.GotoStmt, ast.LabelStmt,
+               ast.CaseStmt, ast.DefaultStmt, ast.SwitchStmt)
+
+
 class ASTOptimizer:
+    """Use the target widths for every fold. Drivers can override the costs."""
+
+    unroll_cost = None
+    unroll_slack = 0
+    speed_unroll_slack = 0
+    debug_unroll = False
+    unroll_declarations = True
+    reduce_multiply = True
+    fold_variable_zero = True
+
     def __init__(self, opt_level: int = 2, type_config: TypeConfig | None = None):
         self.stats: dict[str, int] = {}
         self._changed = False
@@ -218,6 +309,41 @@ class ASTOptimizer:
 
     def optimize(self, tu: ast.TranslationUnit) -> ast.TranslationUnit:
         """Optimize all expressions in the translation unit (multi-pass)."""
+        gt = {}
+        aliases = {}
+        local_typedefs = set()
+        for item in tu.items or []:
+            if isinstance(item, ast.Declaration):
+                typedef = any(isinstance(spec, ast.StorageClass) and spec.kw.text == "typedef"
+                              for spec in item.decl_specs)
+                for d in item.declarators or []:
+                    dd = getattr(d, "declarator", None)
+                    nm = getattr(getattr(dd, "name", None), "text", None)
+                    key = _decl_type_key(item.decl_specs, dd)
+                    if nm is None:
+                        continue
+                    if typedef:
+                        aliases[f"td:{nm}"] = key
+                        continue
+                    # a name declared twice with different types: unknown
+                    if nm in gt and gt[nm] != key:
+                        key = None
+                    gt[nm] = key
+            elif self.speed_unroll and isinstance(item, ast.FunctionDef):
+                pending = [item.body]
+                while pending:
+                    node = pending.pop()
+                    if isinstance(node, ast.Declaration) and any(
+                            isinstance(spec, ast.StorageClass) and spec.kw.text == "typedef"
+                            for spec in node.decl_specs):
+                        for d in node.declarators:
+                            name = getattr(d.declarator, "name", None)
+                            if name is not None:
+                                local_typedefs.add(f"td:{name.text}")
+                    pending.extend(children(node))
+        self._unroll_aliases = {name: key for name, key in aliases.items()
+                                if name not in local_typedefs}
+        self._global_types = gt
         self._vol = VolatileInfo(tu)
         self._vol_names = self._vol.file_names
         self._float = FloatInfo(tu)
@@ -234,6 +360,8 @@ class ASTOptimizer:
 
     def _optimize_decl(self, decl) -> None:
         if isinstance(decl, ast.FunctionDef):
+            if function_name(decl) in self.optnone:
+                return
             if decl.body is not None:
                 self._vol_names = self._vol.names_for(decl)
                 self._float.enter(decl)
@@ -266,7 +394,24 @@ class ASTOptimizer:
 
     # === Statement walkers (with dead code elimination) ===
 
-    def _optimize_stmt(self, stmt: ast.Statement) -> None:
+    def _optimize_stmt(self, stmt) -> None:
+        self._visit_stmt(stmt)
+        if not self.dead_test:
+            return
+        if isinstance(stmt, ast.CompoundStmt):
+            keep = [i for i in stmt.items or []
+                    if not self._dead_if(i) and not self._never_entered(i)]
+            if len(keep) != len(stmt.items or []):
+                stmt.items = keep
+                self._stat("dead_test")
+                self._changed = True
+        elif (isinstance(stmt, (ast.ForStmt, ast.WhileStmt, ast.DoWhileStmt))
+              and self._dead_if(stmt.body)):
+            stmt.body = ast.EmptyStmt(pos=stmt.pos)
+            self._stat("dead_test")
+            self._changed = True
+
+    def _visit_stmt(self, stmt: ast.Statement) -> None:
         self._float.clear_memo()
         if (self.opt_level >= 3
                 and isinstance(stmt, (ast.LabelStmt,) + _CASE)):
@@ -592,16 +737,88 @@ class ASTOptimizer:
             return expr
         return expr
 
-    def _fold_ternary(self, expr: ast.TernaryOp) -> ast.Expression:
-        """Constant condition folding; the three operands are optimised.
-        A back end that knows the types of the branches may refuse."""
-        if expr.true_expr is not None and isinstance(expr.condition, ast.IntLiteral):
+    def _fold_ternary(self, expr):
+        """Preserve the common type of both operands of a conditional."""
+        t = expr.condition if expr.true_expr is None else expr.true_expr
+        f = expr.false_expr
+        if (isinstance(expr.condition, ast.IntLiteral)
+                and isinstance(t, ast.IntLiteral)
+                and isinstance(f, ast.IntLiteral)
+                and self._literal_type(t)[:2] == self._literal_type(f)[:2]):
             self._stat("ternary_fold")
             self._changed = True
-            return expr.true_expr if _iv(expr.condition) != 0 else expr.false_expr
+            return t if int_value(expr.condition) != 0 else f
         return expr
 
-    # === Binary operation optimizer ===
+    # ---- typed constant folding
+
+    def _bits(self, rank: int) -> int:
+        tc = self.type_config
+        return 8 * {_INT: tc.int_size, _LONG: tc.long_size,
+                    _LLONG: tc.long_long_size}[rank]
+
+    def _literal_type(self, lit) -> tuple[int, bool, int]:
+        """(rank, unsigned, value) of an integer literal (C 6.4.4.1)."""
+        value = integer_types.classify(lit, self.type_config)
+        if value is None:
+            raise ValueError("integer literal is too large for the target")
+        number, name, signed = value
+        return integer_types.NAMES.index(name) + 1, not signed, number
+
+    def _wrap(self, value: int, rank: int, unsigned: bool) -> int:
+        bits = self._bits(rank)
+        value &= (1 << bits) - 1
+        if not unsigned and value >= (1 << (bits - 1)):
+            value -= 1 << bits
+        return value
+
+    def _mint(self, value: int, rank: int, unsigned: bool):
+        lit = make_int_lit(value, unsigned=unsigned)
+        suffix = {_INT: "", _LONG: "L", _LLONG: "LL"}[rank]
+        if suffix:
+            tok = lit.value
+            lit = ast.IntLiteral(value=type(tok)(
+                name=tok.name, text=tok.text + suffix, line=0, column=0,
+                offset=0, file_id=0), pos=lit.pos)
+        return lit
+
+    def _common(self, a, b) -> tuple[int, bool]:
+        """Usual arithmetic conversions (C 6.3.1.8) of two literal types."""
+        names = integer_types.NAMES
+        name, unsigned = integer_types.common_type(
+            self.type_config, (names[a[0] - 1], a[1]), (names[b[0] - 1], b[1]))
+        return names.index(name) + 1, unsigned
+
+    def _fold_typed(self, op: str, left, right):
+        """Fold ``left op right``; None when C leaves it undefined."""
+        lt_, rt_ = self._literal_type(left), self._literal_type(right)
+        if op in ("<<", ">>"):
+            rank, unsigned, a = lt_
+            n = rt_[2]
+            if not 0 <= n < self._bits(rank):
+                return None
+            a = self._wrap(a, rank, unsigned)
+            result = a << n if op == "<<" else a >> n
+            return self._mint(self._wrap(result, rank, unsigned),
+                              rank, unsigned)
+        rank, unsigned = self._common(lt_, rt_)
+        a = self._wrap(lt_[2], rank, unsigned)
+        b = self._wrap(rt_[2], rank, unsigned)
+        if op in ("==", "!=", "<", ">", "<=", ">="):
+            result = {"==": a == b, "!=": a != b, "<": a < b, ">": a > b,
+                      "<=": a <= b, ">=": a >= b}[op]
+            return make_int_lit(int(result))
+        if op in ("/", "%"):
+            if b == 0:
+                return None
+            q = abs(a) // abs(b)
+            if (a < 0) != (b < 0):
+                q = -q
+            result = q if op == "/" else a - q * b
+        else:
+            result = {"+": a + b, "-": a - b, "*": a * b, "&": a & b,
+                      "|": a | b, "^": a ^ b}[op]
+        return self._mint(self._wrap(result, rank, unsigned), rank, unsigned)
 
     def _optimize_binary(self, expr: ast.BinaryOp) -> ast.Expression:
         op = _op(expr)
@@ -616,40 +833,20 @@ class ASTOptimizer:
         if op in ("&&", "||", ","):
             return expr
 
-        # === Constant folding: both operands are IntLiteral ===
-        if isinstance(left, ast.IntLiteral) and isinstance(right, ast.IntLiteral):
-            # Use wider mask of the two operands
-            mask = max(self._literal_mask(left), self._literal_mask(right))
-            # C standard 6.4.4.1: hex/octal literals that exceed signed range
-            # are effectively unsigned (e.g., 0xab00 is unsigned int on 16-bit)
-            unsigned = (self._is_effectively_unsigned(left) or
-                        self._is_effectively_unsigned(right))
-            # `is_long` propagates from operand suffixes; widening from
-            # `mask` is only meaningful if the mask exceeds the target
-            # int width. On 32-bit-int targets, mask=0xFFFFFFFF doesn't
-            # mean "long" (which is also 32-bit); only mask > uint_max
-            # would force a long-or-wider promotion.
-            is_long = int_flags(left)[0] or int_flags(right)[0] or mask > self.type_config.uint_max
-            is_long_long = (
-                int_flags(left)[1]
-                or int_flags(right)[1]
-                or mask > self.type_config.ulong_max
-            )
-            result = self._fold_constants(op, _iv(left), _iv(right), unsigned, mask)
-            if result is not None:
-                # Convert masked result back to signed representation so that
-                # _is_long_expr doesn't incorrectly promote to 32-bit.
-                # e.g., (1 - 2) & 0xFFFF = 65535 must be stored as -1.
-                if not unsigned:
-                    half = (mask + 1) >> 1
-                    if result >= half:
-                        result -= (mask + 1)
-                self._stat("const_fold")
-                self._changed = True
-                # Preserve unsignedness so a subsequent fold (e.g. an
-                # outer relational compare) applies C's usual arithmetic
-                # conversions — `(-1) >= (UINT_MAX)` must fold to 1.
-                return make_int_lit(result, unsigned=unsigned)
+        if (op in ("^", "-") and self._is_same_identifier(left, right)
+                and not (self.fold_variable_zero and self._plain_int(left))):
+            # Replacing ``x ^ x`` or ``x - x`` with int zero can change the
+            # type of the result. ``(-31932 + (ul ^ ul)) >> 31`` is an
+            # unsigned long shift, and with an int it shifted a negative.
+            return expr
+        if (op in _FOLD_OPS and isinstance(expr.left, ast.IntLiteral)
+                and isinstance(expr.right, ast.IntLiteral)):
+            folded = self._fold_typed(op, expr.left, expr.right)
+            if folded is None:
+                return expr
+            self._stat("const_fold")
+            self._changed = True
+            return folded
 
         # === Strength reduction: multiply by power-of-2 ===
         if op == "*":
@@ -657,21 +854,21 @@ class ASTOptimizer:
             if result is not None:
                 return result
 
-        # === Strength reduction: divide/modulo by power-of-2 (unsigned only) ===
-        if op == "/" and isinstance(right, ast.IntLiteral):
-            shift = self._log2_if_power_of_2(_iv(right))
-            if (shift is not None and self._is_unsigned_literal(left, right)
-                    and not self._maybe_float(left)):
-                self._stat("div_to_shift")
-                self._changed = True
-                return _binop(">>", left, make_int_lit(shift))
+        # Division needs the converted type of the left operand. A suffix
+        # on the divisor alone cannot justify an unsigned shift.
 
-        if op == "%" and isinstance(right, ast.IntLiteral):
+        if (self.reduce_multiply and op in ("/", "%")
+                and isinstance(left, ast.Identifier)
+                and self._object_key(left) in ("unsigned", "int unsigned")
+                and isinstance(right, ast.IntLiteral)
+                and self._literal_type(right)[0] == _INT):
             shift = self._log2_if_power_of_2(_iv(right))
-            if shift is not None and self._is_unsigned_literal(left, right):
-                self._stat("mod_to_and")
+            if shift is not None and shift > 0:
+                self._stat("div_to_shift" if op == "/" else "mod_to_and")
                 self._changed = True
-                return _binop("&", left, make_int_lit(_iv(right) - 1))
+                if op == "/":
+                    return _binop(">>", left, make_int_lit(shift))
+                return _binop("&", left, make_int_lit(_iv(right) - 1, unsigned=True))
 
         # === Algebraic identity elements ===
         r = self._simplify_identity(expr)
@@ -680,11 +877,6 @@ class ASTOptimizer:
 
         # === Algebraic zero elements ===
         r = self._simplify_zero(expr)
-        if r is not None:
-            return r
-
-        # === Full-mask identities ===
-        r = self._simplify_full_mask(expr)
         if r is not None:
             return r
 
@@ -745,40 +937,18 @@ class ASTOptimizer:
         op = _op(expr)
         operand = expr.operand
 
-        # Constant folding for unary operations
-        if isinstance(operand, ast.IntLiteral):
-            val = _iv(operand)
-            mask = self._literal_mask(operand)
-            result = None
-            if op == "-":
-                result = (-val) & mask
-            elif op == "+":
-                result = val
-            elif op == "~":
-                result = (~val) & mask
-            elif op == "!":
-                result = 1 if val == 0 else 0
-            # Convert masked result back to signed representation so that
-            # _is_long_expr doesn't incorrectly promote to 32-bit.
-            # e.g., -(1) & 0xFFFF = 65535 must be stored as -1, not 65535,
-            # otherwise 65535 > 32767 triggers unwanted long promotion.
-            if result is not None and not int_flags(operand)[2] and op in ("-", "~"):
-                half = (mask + 1) >> 1
-                if result >= half:
-                    result -= (mask + 1)
-            if result is not None:
-                self._stat("const_fold_unary")
-                self._changed = True
-                # Per C99 6.5.3.3: ! operator always returns int (not unsigned, not long)
-                if op == "!":
-                    return make_int_lit(result)
-                # Preserve unsignedness: `-123U` folds to 4294967173,
-                # which minted as a bare decimal doesn't fit int/32-bit
-                # long and wrongly promotes to long long (a later
-                # `int != that` then runs as a 64-bit compare and
-                # mis-handles the sign). Tag it unsigned so it stays
-                # `unsigned int`. Mirrors the binary const-fold paths.
-                return make_int_lit(result, unsigned=int_flags(operand)[2])
+        if op in ("-", "~", "+") and isinstance(expr.operand, ast.IntLiteral):
+            rank, unsigned, v = self._literal_type(expr.operand)
+            v = self._wrap(v, rank, unsigned)
+            result = {"-": -v, "~": ~v, "+": v}[op]
+            self._stat("const_fold_unary")
+            self._changed = True
+            return self._mint(self._wrap(result, rank, unsigned),
+                              rank, unsigned)
+        if op == "!" and isinstance(operand, ast.IntLiteral):
+            self._stat("const_fold_unary")
+            self._changed = True
+            return make_int_lit(int(_iv(operand) == 0))
 
         # Double negation: -(-x) → x, ~(~x) → x
         if isinstance(operand, ast.UnaryOp) and _op(operand) == op and op in ("-", "~"):
@@ -793,6 +963,15 @@ class ASTOptimizer:
 
     # === Strength reduction helpers ===
 
+    def _object_key(self, expr):
+        name = _idname(expr)
+        return self._var_types.get(name, self._global_types.get(name))
+
+    def _plain_int(self, expr):
+        return (isinstance(expr, ast.Identifier)
+                and self._object_key(expr) in ("int", "int signed", "signed", "char", "char signed", "char unsigned")
+                and not self._touches_volatile(expr))
+
     def _strength_reduce_mul(self, expr: ast.BinaryOp) -> ast.Expression | None:
         """Reduce multiply by power-of-2 to shift or addition."""
         left = expr.left
@@ -805,27 +984,13 @@ class ASTOptimizer:
         elif isinstance(left, ast.IntLiteral):
             const, other = left, right
 
-        if const is None:
+        if not self.reduce_multiply or const is None:
             return None
-
-        # Don't strength-reduce when the other operand is float-typed: shift
-        # is undefined for floats and `x + x` would still produce a float.
-        # The latter is fine in principle, but we'd need to know the type to
-        # confirm.  Cast nodes around float values are the common case
-        # ((float)N * 16) and we conservatively bail out for any cast or
-        # float literal — _or_ for any expression that contains a
-        # FloatLiteral subterm (e.g. `-.5 * (1<<16)` parses with the inner
-        # `(1<<16)` already collapsed to `IntLiteral(65536)`, so `other`
-        # there is `UnaryOp(-, FloatLiteral)` — not a Cast or FloatLiteral
-        # at the top, but we still mustn't shift it).
-        if isinstance(other, (ast.FloatLiteral, ast.Cast)):
-            if isinstance(other, ast.Cast):
-                t = other.target_type
-                if _is_float_type_node(t):
-                    return None
-            else:
-                return None
-        if _expr_has_float(other) or self._maybe_float(other):
+        if self._literal_type(const)[:2] != (_INT, False):
+            return None
+        if not self._plain_int(other) and not (
+                isinstance(other, _MEMBER) and not self._maybe_float(other)
+                and not self._touches_volatile(other)):
             return None
 
         val = _iv(const)
@@ -844,7 +1009,7 @@ class ASTOptimizer:
             self._stat("mul_to_shift")
             self._changed = True
             if shift == 1 and not self._expr_is_impure(other):
-                # x * 2 → x + x (single ADD HL,HL).
+                # Double a value with one addition.
                 # Skip when `other` has side effects — duplicating a
                 # `(n += 5)` or function-call operand would fire the
                 # effect twice and produce the wrong value.
@@ -855,50 +1020,22 @@ class ASTOptimizer:
 
     # === Algebraic simplification helpers ===
 
-    def _simplify_identity(self, expr: ast.BinaryOp) -> ast.Expression | None:
-        """Remove identity elements: x+0→x, x*1→x, etc.
-
-        Skip the simplification if dropping the literal would lose a
-        unsigned/long type promotion that the C standard would have
-        applied. e.g. `0U ^ x` has type `unsigned int` even when `x` is
-        `int` — replacing it with just `x` would silently change the
-        result type back to `int`, mis-driving downstream code paths
-        (sign-extension, comparison signedness, etc.).
-        """
-        op = _op(expr)
-        left = expr.left
-        right = expr.right
-
-        # If the literal forces a wider/unsigned type via the usual
-        # arithmetic conversions, eliding it would change the type of
-        # the surrounding expression. Don't simplify in that case.
-        # `L` alone is fine on targets where `long` and `int` share width
-        # (the uc386 case); but `U` and `LL` change codegen. We're
-        # intentionally conservative here — the cost is one missed
-        # simplification, not a correctness bug.
-        def _literal_promotes(lit: ast.Expression, other: ast.Expression) -> bool:
-            if not isinstance(lit, ast.IntLiteral):
-                return False
-            if int_flags(lit)[2] or int_flags(lit)[1]:
-                return True
-            return False
-
-        l_zero = (
-            isinstance(left, ast.IntLiteral) and _iv(left) == 0
-            and not _literal_promotes(left, right)
-        )
-        r_zero = (
-            isinstance(right, ast.IntLiteral) and _iv(right) == 0
-            and not _literal_promotes(right, left)
-        )
-        l_one = (
-            isinstance(left, ast.IntLiteral) and _iv(left) == 1
-            and not _literal_promotes(left, right)
-        )
-        r_one = (
-            isinstance(right, ast.IntLiteral) and _iv(right) == 1
-            and not _literal_promotes(right, left)
-        )
+    def _simplify_identity(self, expr):
+        """Keep suffixes that can change the result type, even at equal widths."""
+        for e in (expr.left, expr.right):
+            if isinstance(e, ast.IntLiteral) and any(int_flags(e)[:3]):
+                return None
+        op = expr.op.text if hasattr(expr.op, "text") else expr.op
+        if op == "%" and not (self.fold_variable_zero and self._plain_int(expr.left)):
+            # ``x % 1`` is a 0 of the type of x promoted, not an int 0:
+            # ``1 ? s : (l % 1)`` is a long and ``u /= (...)`` divides
+            # by a long.  Left to the code generator.
+            return None
+        left, right = expr.left, expr.right
+        l_zero = isinstance(left, ast.IntLiteral) and _iv(left) == 0
+        r_zero = isinstance(right, ast.IntLiteral) and _iv(right) == 0
+        l_one = isinstance(left, ast.IntLiteral) and _iv(left) == 1
+        r_one = isinstance(right, ast.IntLiteral) and _iv(right) == 1
 
         # x + 0 is not x for a float x of -0.0.
         if op == "+" and (self._maybe_float(left) or self._maybe_float(right)):
@@ -949,104 +1086,15 @@ class ASTOptimizer:
             self._changed = True
         return result
 
-    def _simplify_zero(self, expr: ast.BinaryOp) -> ast.Expression | None:
-        """Simplify zero-producing operations: x*0→0, x&0→0, etc.
-
-        Only fires when the discarded (non-zero) operand is side-effect-free.
-        `0 % a++` must still increment a, so the simplification is unsafe
-        unless we can drop the other side without losing side effects.
-        """
-        op = _op(expr)
-        left = expr.left
-        right = expr.right
-
-        l_zero = isinstance(left, ast.IntLiteral) and _iv(left) == 0
-        r_zero = isinstance(right, ast.IntLiteral) and _iv(right) == 0
-        l_pure = not self._expr_is_impure(left)
-        r_pure = not self._expr_is_impure(right)
-
-        # x * 0 and 0 / x of a float are a float (and NaN for infinity).
-        if op in ("*", "/") and (self._maybe_float(left)
-                                 or self._maybe_float(right)):
+    def _simplify_zero(self, expr):
+        if not self.fold_variable_zero or _op(expr) not in ("*", "&"):
             return None
-
-        if op == "*":
-            if (r_zero and l_pure) or (l_zero and r_pure):
+        for x, k in ((expr.left, expr.right), (expr.right, expr.left)):
+            if (self._plain_int(x) and isinstance(k, ast.IntLiteral)
+                    and self._literal_type(k) == (_INT, False, 0)):
                 self._stat("zero_element")
                 self._changed = True
                 return make_int_lit(0)
-        elif op == "&":
-            if (r_zero and l_pure) or (l_zero and r_pure):
-                self._stat("zero_element")
-                self._changed = True
-                return make_int_lit(0)
-        elif op == "/" and l_zero and r_pure:
-            self._stat("zero_element")
-            self._changed = True
-            return make_int_lit(0)
-        elif op == "%" and l_zero and r_pure:
-            self._stat("zero_element")
-            self._changed = True
-            return make_int_lit(0)
-        elif op in ("<<", ">>") and l_zero and r_pure:
-            self._stat("zero_element")
-            self._changed = True
-            return make_int_lit(0)
-
-        return None
-
-    def _simplify_full_mask(self, expr: ast.BinaryOp) -> ast.Expression | None:
-        """Simplify full-mask identities: x & 0xFFFF → x, x | 0xFFFF → 0xFFFF, etc.
-
-        IMPORTANT: These are only safe when the other operand is also 16-bit.
-        If the other operand could be wider (32/64-bit), these are WRONG:
-        - (long long)x & 0xFFFF ≠ x  (truncates upper bits)
-        - (long long)x | 0xFFFF ≠ 0xFFFF  (loses upper bits)
-        Only apply when the other operand is a non-long IntLiteral.
-        """
-        op = _op(expr)
-        left = expr.left
-        right = expr.right
-
-        # Determine the effective mask value for 16-bit
-        r_full = isinstance(right, ast.IntLiteral) and (_iv(right) & 0xFFFF) == 0xFFFF and not int_flags(right)[0]
-        l_full = isinstance(left, ast.IntLiteral) and (_iv(left) & 0xFFFF) == 0xFFFF and not int_flags(left)[0]
-
-        # Only safe when the OTHER operand is known to be 16-bit
-        r_safe_16 = isinstance(right, ast.IntLiteral) and not int_flags(right)[0]
-        l_safe_16 = isinstance(left, ast.IntLiteral) and not int_flags(left)[0]
-
-        if op == "&":
-            # x & 0xFFFF → x (only when x is 16-bit)
-            if r_full and l_safe_16:
-                self._stat("full_mask")
-                self._changed = True
-                return left
-            if l_full and r_safe_16:
-                self._stat("full_mask")
-                self._changed = True
-                return right
-        elif op == "|":
-            # x | 0xFFFF → 0xFFFF (only when x is 16-bit)
-            if r_full and l_safe_16:
-                self._stat("full_mask")
-                self._changed = True
-                return make_int_lit(0xFFFF)
-            if l_full and r_safe_16:
-                self._stat("full_mask")
-                self._changed = True
-                return make_int_lit(0xFFFF)
-        elif op == "^":
-            # x ^ 0xFFFF → ~x (only when x is 16-bit)
-            if r_full and l_safe_16:
-                self._stat("full_mask")
-                self._changed = True
-                return _unop("~", left)
-            if l_full and r_safe_16:
-                self._stat("full_mask")
-                self._changed = True
-                return _unop("~", right)
-
         return None
 
     def _simplify_idempotent(self, expr: ast.BinaryOp) -> ast.Expression | None:
@@ -1072,7 +1120,85 @@ class ASTOptimizer:
 
     # === Nested constant folding ===
 
-    def _nested_const_fold(self, expr: ast.BinaryOp) -> ast.Expression | None:
+    # (outer op, inner op) -> (new op, how c3 is made from c1 and c2)
+    _NESTED = {
+        ("+", "+"): ("+", lambda c1, c2: c1 + c2),
+        ("+", "-"): ("+", lambda c1, c2: c2 - c1),
+        ("-", "+"): ("+", lambda c1, c2: c1 - c2),
+        ("-", "-"): ("-", lambda c1, c2: c1 + c2),
+        ("*", "*"): ("*", lambda c1, c2: c1 * c2),
+    }
+
+    def _fits(self, value: int, rank: int, unsigned: bool) -> bool:
+        bits = self._bits(rank)
+        if unsigned:
+            return 0 <= value < (1 << bits)
+        return -(1 << (bits - 1)) <= value < (1 << (bits - 1))
+
+    def _nested_const_fold(self, expr):
+        """(x op c1) op c2 -> x op c3, with c3 of the common type of c1, c2.
+
+        uc_core wraps c3 to the width of the literals, without a sign:
+        ``(x - 31) - (-127)`` became ``x - 65440``, a long constant, and
+        a long x then lost 65536 on the way.  c3 is made here from the
+        exact values, and the fold is not made when c3 does not fit the
+        common type of c1 and c2 (x may be wider than either).
+        """
+        inner = expr.left
+        outer = expr.op.text if hasattr(expr.op, "text") else expr.op
+        if self._maybe_float(inner):
+            return None          # (f + 1) + 2 is not f + 3 in a float
+        if (isinstance(expr.right, ast.IntLiteral)
+                and isinstance(inner, ast.BinaryOp)
+                and isinstance(inner.right, ast.IntLiteral)):
+            iop = inner.op.text if hasattr(inner.op, "text") else inner.op
+            rule = self._NESTED.get((outer, iop))
+            if rule is not None:
+                t1 = self._literal_type(inner.right)
+                t2 = self._literal_type(expr.right)
+                if t1[0] != t2[0]:
+                    # The inner operation wraps at the width of its own
+                    # type: `(u + 65535u) - 256ULL` is `3 - 256` in 64
+                    # bits, not `u + 65279`.
+                    return None
+                rank, unsigned = self._common(t1, t2)
+                c3 = rule[1](self._wrap(t1[2], t1[0], t1[1]),
+                             self._wrap(t2[2], t2[0], t2[1]))
+                if not self._fits(c3, rank, unsigned):
+                    return None
+                new_op = rule[0]
+                if new_op == "-" and c3 < 0 and self._fits(-c3, rank, unsigned):
+                    new_op, c3 = "+", -c3
+                elif new_op == "-" and c3 < 0:
+                    return None
+                self._stat("nested_fold")
+                self._changed = True
+                if c3 == 0 and new_op in ("+", "-"):
+                    return inner.left
+                return _binop(new_op, inner.left,
+                              self._mint(c3, rank, unsigned))
+        if (isinstance(expr.right, ast.IntLiteral)
+                and isinstance(inner, ast.BinaryOp)
+                and isinstance(inner.right, ast.IntLiteral)
+                and self._literal_type(inner.right)[0]
+                != self._literal_type(expr.right)[0]
+                and (expr.op.text if hasattr(expr.op, "text") else expr.op)
+                in ("+", "-", "*")):
+            return None
+        result = self._fold_nested_bits(expr)
+        if (isinstance(result, ast.BinaryOp)
+                and isinstance(result.right, ast.IntLiteral)
+                and isinstance(expr.right, ast.IntLiteral)
+                and isinstance(inner, ast.BinaryOp)
+                and isinstance(inner.right, ast.IntLiteral)):
+            rank, unsigned = self._common(self._literal_type(inner.right),
+                                          self._literal_type(expr.right))
+            if rank != _INT or unsigned:
+                c3 = self._wrap(int_value(result.right), rank, unsigned)
+                result.right = self._mint(c3, rank, unsigned)
+        return result
+
+    def _fold_nested_bits(self, expr):
         """Fold nested constants: (x + c1) + c2 → x + (c1+c2), etc."""
         op = _op(expr)
         right = expr.right
@@ -1093,11 +1219,6 @@ class ASTOptimizer:
             c1 = _iv(left.right)
             x = left.left
             # Use wider mask of the two constants
-            is_long = int_flags(right)[0] or int_flags(left.right)[0]
-            is_long_long = (
-                int_flags(right)[1]
-                or getattr(left.right, 'is_long_long', False)
-            )
             is_unsigned = int_flags(right)[2] or int_flags(left.right)[2]
             mask = max(self._literal_mask(right), self._literal_mask(left.right))
             if (op in ("+", "-", "*") and inner_op in ("+", "-", "*")
@@ -1979,112 +2100,406 @@ class ASTOptimizer:
 
     # === Level 3: Loop unrolling ===
 
-    def _try_loop_unroll(self, stmt: ast.ForStmt) -> ast.CompoundStmt | None:
-        """Try to unroll a small constant-bound for loop."""
-        # Match: for (var = const; var < const; var++) or similar
+    @staticmethod
+    def _contains_flow_control(node) -> bool:
+        """Find jumps and labels in nested statements, including switches."""
+        stack = [node]
+        while stack:
+            x = stack.pop()
+            if isinstance(x, list):
+                stack.extend(x)
+                continue
+            if not _is_node(x):
+                continue
+            if isinstance(x, _FLOW_NODES):
+                return True
+            for f in _fields(x):
+                stack.append(getattr(x, f, None))
+        return False
+
+    dead_test = True
+    loop_unroll = True
+    speed_unroll = False
+    empty_loop_fold = True
+
+    # Ordinary integer counters. Use the smaller of the counter and int limits.
+    _FOLD_TYPES = frozenset((
+        "int", "unsigned", "int unsigned", "short", "int short",
+        "short unsigned", "int short unsigned", "long", "int long",
+        "long unsigned", "int long unsigned", "long long",
+        "long long unsigned", "int long long", "int long long unsigned"))
+
+    _global_types: dict = {}
+
+    # Names of the functions under optnone (docs/optnone.md): the walk
+    # leaves the body of each one as it is written.
+    optnone: frozenset = frozenset()
+
+    def _counter_limit(self, key):
+        if key in ("char unsigned", "char signed", "char"):
+            size = self.type_config.char_size
+            return (1 << (8 * size - (key != "char unsigned"))) - 1
+        if key not in self._FOLD_TYPES:
+            return None
+        if "short" in key:
+            return min(self.type_config.int_max, (1 << (8 * self.type_config.short_size - 1)) - 1)
+        return self.type_config.int_max
+
+    def _try_empty_loop(self, stmt):
+        """``for (v = c1; v < c2; v += c) ;`` with constant bounds, a
+        non-volatile counter of an integer type and an empty body becomes
+        ``v = final;``, where ``final`` is the value that ends the loop."""
+        if not self.empty_loop_fold or not self._is_empty_stmt(stmt.body):
+            return None
         init = stmt.init
-        cond = stmt.condition
-        update = stmt.update
-
-        # Check init: `var = const` (expression form, var declared in an
-        # enclosing scope) or `T var = const;` (declaration form, var
-        # scoped to the loop — must be re-declared in the unrolled block).
-        init_decl = None
-        if isinstance(init, ast.BinaryOp) and _op(init) == "=":
-            if not isinstance(init.left, ast.Identifier):
-                return None
-            if not isinstance(init.right, ast.IntLiteral):
-                return None
-            var_name = _idname(init.left)
-            start_val = _iv(init.right)
-            if var_name in self._vol_names:
-                return None
-        elif isinstance(init, ast.Declaration):
-            with_init = [d for d in (init.declarators or [])
-                         if isinstance(d, ast.InitDeclaratorWithInit)]
-            if len(with_init) != 1:
-                return None  # 0 or multiple declarators: not a simple counter
-            d = with_init[0]
-            if not isinstance(d.init, ast.IntLiteral):
-                return None
-            var_name = _declarator_ident(d.declarator)
-            if var_name is None or var_name in self._vol_names:
-                return None
-            start_val = _iv(d.init)
-            init_decl = init  # re-emit once so `var` stays declared
-        else:
+        if isinstance(init, ast.ExpressionStmt):
+            init = init.expr
+        if not (isinstance(init, ast.BinaryOp) and _op(init) == "="
+                and isinstance(init.left, ast.Identifier)
+                and isinstance(init.right, ast.IntLiteral)):
             return None
-
-        # Check condition: var < const, var <= const, var != const
-        if not isinstance(cond, ast.BinaryOp):
+        name = _idname(init.left)
+        start = _iv(init.right)
+        cond, upd = stmt.condition, stmt.update
+        if not (isinstance(cond, ast.BinaryOp)
+                and isinstance(cond.left, ast.Identifier)
+                and _idname(cond.left) == name
+                and isinstance(cond.right, ast.IntLiteral)):
             return None
-        if not isinstance(cond.left, ast.Identifier) or _idname(cond.left) != var_name:
-            return None
-        if not isinstance(cond.right, ast.IntLiteral):
-            return None
-        end_val = _iv(cond.right)
-        cmp_op = _op(cond)
-
-        # Check update: var++ / ++var (UnaryOp prefix or PostfixOp) or
-        # var += 1. The auto-AST splits postfix `i++` into PostfixOp;
-        # both it and prefix UnaryOp carry .op (Token) and .operand.
-        step = None
-        if isinstance(update, (ast.UnaryOp, ast.PostfixOp)) and _op(update) == "++" and isinstance(update.operand, ast.Identifier) and _idname(update.operand) == var_name:
+        end = _iv(cond.right)
+        if (isinstance(upd, (ast.UnaryOp, ast.PostfixOp))
+                and _op(upd) == "++"
+                and isinstance(upd.operand, ast.Identifier)
+                and _idname(upd.operand) == name):
             step = 1
-        elif isinstance(update, ast.BinaryOp) and _op(update) == "+=" and isinstance(update.left, ast.Identifier) and _idname(update.left) == var_name and isinstance(update.right, ast.IntLiteral):
-            step = _iv(update.right)
-        if step is None or step <= 0:
-            return None
-
-        # Calculate iteration count
-        if cmp_op == "<":
-            iterations = max(0, (end_val - start_val + step - 1) // step)
-        elif cmp_op == "<=":
-            iterations = max(0, (end_val - start_val + step) // step)
-        elif cmp_op == "!=":
-            if (end_val - start_val) % step != 0:
-                return None  # Would be infinite loop
-            iterations = max(0, (end_val - start_val) // step)
+        elif (isinstance(upd, ast.BinaryOp) and _op(upd) == "+="
+                and isinstance(upd.left, ast.Identifier)
+                and _idname(upd.left) == name
+                and isinstance(upd.right, ast.IntLiteral)):
+            step = _iv(upd.right)
         else:
             return None
-
-        # Check criteria
-        if iterations > 4 or iterations <= 0:
+        if step is None or start is None or end is None or step <= 0:
             return None
+        if self._touches_volatile(cond.left):
+            return None
+        if name in self._var_types:
+            tkey = self._var_types[name]
+        else:
+            tkey = self._global_types.get(name)
+        limit = self._counter_limit(tkey)
+        if tkey not in self._FOLD_TYPES or not (0 <= start <= limit and 0 <= end <= limit):
+            return None
+        cmp_op = _op(cond)
+        if cmp_op == "<":
+            n = max(0, (end - start + step - 1) // step)
+        elif cmp_op == "<=":
+            n = max(0, (end - start + step) // step)
+        elif cmp_op == "!=":
+            if end < start or (end - start) % step:
+                return None
+            n = (end - start) // step
+        else:
+            return None
+        final = start + n * step
+        if final > limit:
+            return None
+        self._stat("empty_loop_fold")
+        self._changed = True
+        return ast.CompoundStmt(items=[ast.ExpressionStmt(expr=_binop(
+            "=", make_identifier(name), make_int_lit(final)))])
 
-        # Check body size and no break/continue/goto/labels
+    # ---- a short counted loop (docs/k2_code_size.md)
+
+    def _unroll_declared(self, stmt):
+        """Keep the counter in its own block and preserve any outer name."""
+        decl = stmt.init
+        if len(decl.declarators or ()) != 1:
+            return None
+        d = decl.declarators[0]
+        if (not isinstance(d, ast.InitDeclaratorWithInit)
+                or not isinstance(d.init, ast.IntLiteral)
+                or not all(isinstance(s, ast.BasicTypeSpec) for s in decl.decl_specs)
+                or _decl_type_key(decl.decl_specs, d.declarator) != "int"):
+            return None
+        name = _declarator_ident(d.declarator)
+        if not name or name in self._var_types or name in self._global_types:
+            return None
+        view = copy.copy(stmt)
+        view.init = _binop("=", make_identifier(name), d.init)
+        snap = self._snapshot()
+        self._var_types[name] = "int"
+        try:
+            result = self._try_loop_unroll(view, scoped_counter=True)
+        finally:
+            self._restore(snap)
+            self._var_types.pop(name, None)
+        if result is not None:
+            result.items.insert(0, decl)
+        return result
+
+    def _try_loop_unroll(self, stmt, *, scoped_counter=False):
+        """Copy a short counted loop only within the target expansion budget.
+
+        Preserve the exit value. A counter cannot escape or change in the body.
+        """
+        folded = self._try_empty_loop(stmt)
+        if folded is not None:
+            return folded
+        if not self.loop_unroll:
+            return None
+        if isinstance(stmt.init, ast.Declaration):
+            return self._unroll_declared(stmt) if self.unroll_declarations else None
+        # A short loop that is the whole body of another loop is the only
+        # place that the caller never visits (it visits the items of a
+        # block).  It is unrolled first, in place.
+        if isinstance(stmt.body, ast.ForStmt):
+            inner = self._try_loop_unroll(stmt.body)
+            if inner is not None:
+                stmt.body = inner
+        init = stmt.init
+        view = stmt
+        name = None
+        if isinstance(init, ast.ExpressionStmt):
+            init = init.expr
+            view = copy.copy(stmt)
+            view.init = init
+        if (isinstance(init, ast.BinaryOp) and _op(init) == "="
+                and isinstance(init.left, ast.Identifier)
+                and isinstance(init.right, ast.IntLiteral)):
+            name = _idname(init.left)
+            start = _iv(init.right)
+        else:
+            return None                 # the declaration form: left alone
+        cond, upd = stmt.condition, stmt.update
+        if not (isinstance(cond, ast.BinaryOp)
+                and isinstance(cond.left, ast.Identifier)
+                and _idname(cond.left) == name
+                and isinstance(cond.right, ast.IntLiteral)):
+            return None
+        end = _iv(cond.right)
+        if (isinstance(upd, (ast.UnaryOp, ast.PostfixOp))
+                and _op(upd) in ("++", "--")
+                and isinstance(upd.operand, ast.Identifier)
+                and _idname(upd.operand) == name):
+            step = 1 if _op(upd) == "++" else -1
+        elif (isinstance(upd, ast.BinaryOp) and _op(upd) == "+="
+                and isinstance(upd.left, ast.Identifier)
+                and _idname(upd.left) == name
+                and isinstance(upd.right, ast.IntLiteral)):
+            step = _iv(upd.right)
+        else:
+            return None
+        down = (self.speed_unroll and step == -1 and _op(upd) == "--"
+                and _op(cond) in (">=", ">") and not int_flags(cond.right)[2])
+        if step is None or (step <= 0 and not down) or min(start, end) < 0:
+            return None
+        if name in self._address_taken_vars:
+            return None
+        if self._touches_volatile(cond.left):
+            return None                 # every read of a volatile counts
+        if name in self._get_modified_vars_in_stmt(stmt.body):
+            return None
+        cmp_op = _op(cond)
+        if down:
+            n = start - end + int(cmp_op == ">=")
+        elif cmp_op == "<":
+            n = max(0, (end - start + step - 1) // step)
+        elif cmp_op == "<=":
+            n = max(0, (end - start + step) // step)
+        elif cmp_op == "!=":
+            if (end - start) % step:
+                return None
+            n = max(0, (end - start) // step)
+        else:
+            return None
+        if not 1 <= n <= (16 if self.speed_unroll else 4):
+            return None
         body = stmt.body
-        body_stmts = self._get_flat_stmts(body)
-        if body_stmts is None:
+        stmts = self._get_flat_stmts(body)
+        scoped = stmts is None and self.speed_unroll and isinstance(body, ast.CompoundStmt)
+        if scoped:
+            # Keep the block around each iteration so initialized scalar
+            # temporaries have their original lifetime and scope.
+            stmts = body.items
+            for st in stmts:
+                if not isinstance(st, ast.Declaration):
+                    if not isinstance(st, ast.ExpressionStmt) or _has_declaration(st):
+                        return None
+                    continue
+                if any(isinstance(x, ast.StorageClass) for x in st.decl_specs):
+                    return None
+                for d in st.declarators or []:
+                    dd = d.declarator
+                    var = getattr(getattr(dd, "name", None), "text", None)
+                    if (not var or var == name or var in self._address_taken_vars
+                            or _decl_type_key(st.decl_specs, dd) not in
+                            ("int", "short", "unsigned", "int unsigned", "char unsigned")
+                            or getattr(d, "init", None) is None):
+                        return None
+        if (stmts is None or len(stmts) > 40 or self._contains_flow_control(body)
+                or not scoped and _has_declaration(body)):
             return None
-        if len(body_stmts) > 3:
+        if n > 4 and not scoped:
+            for st in stmts:
+                if isinstance(st, ast.ExpressionStmt):
+                    continue
+                if not isinstance(st, (ast.IfStmt, ast.IfStmtElse)):
+                    return None
+                # Replicate a branch only if the induction constant can
+                # simplify its predicate. Preserve register-resident loops
+                # whose condition only depends on a running result.
+                pending = [st.condition]
+                while pending:
+                    x = pending.pop()
+                    if isinstance(x, ast.Identifier) and _idname(x) == name:
+                        break
+                    pending.extend(children(x))
+                else:
+                    return None
+        if scoped:
+            stmts = [body]
+        # an inner short loop is unrolled first: the size of the outer
+        # decision then counts the folded inner copies
+        stmts = [self._try_loop_unroll(x) or x
+                 if isinstance(x, ast.ForStmt) else x for x in stmts]
+        nodes, calls = _size_of_tree(stmts)
+        if n > 1 and calls:
+            if not self.speed_unroll or n > 8:
+                return None
+            # Inline assembly, statement expressions and opaque counters
+            # cannot be cloned safely. Only ordinary C calls are eligible.
+            pending = list(stmts)
+            while pending:
+                node = pending.pop()
+                if type(node).__name__ in ("AsmStmt", "AsmDeclaration", "StmtExpr"):
+                    return None
+                pending.extend(children(node))
+        type_key = self._var_types.get(name, self._global_types.get(name))
+        if self.speed_unroll:
+            seen = set()
+            while type_key in self._unroll_aliases and type_key not in seen:
+                seen.add(type_key)
+                type_key = self._unroll_aliases[type_key]
+        kind = {"int": "s", "short": "s", "int short": "s",
+                "unsigned": "u", "int unsigned": "u",
+                "char unsigned": "c"}.get(type_key)
+        final = start + n * step
+        if down and kind != "s":
             return None
-        if self._contains_flow_control(body):
+        limit = self._counter_limit(type_key)
+        if limit is None or max(start, final, end) > limit:
             return None
-
-        # Unroll!
+        if (self.speed_unroll and kind is None) or (calls and name in self._global_types):
+            return None
+        if kind is not None and _has_type_use(stmts):
+            kind = None         # sizeof(v), _Generic(v): the type matters
+        if (kind is None and name not in self._var_types
+                and _size_of_tree(stmts)[1]):
+            return None         # a call can change a global counter
+        items: list = []
+        for i in range(n):
+            val = start + i * step
+            if kind is None or scoped_counter:
+                items.append(ast.ExpressionStmt(expr=_binop(
+                    "=", make_identifier(name), make_int_lit(val))))
+            for st in stmts:
+                st = copy.deepcopy(st)
+                if kind is not None and not scoped_counter:
+                    st = _subst_name(st, name, val, kind == "u")
+                items.append(st)
+        if not scoped_counter:
+            items.append(ast.ExpressionStmt(expr=_binop(
+                "=", make_identifier(name), make_int_lit(final))))
+        result = ast.CompoundStmt(items=items)
+        # Fold constant indices and compare the resulting size with
+        # the expansion budget for the selected optimization mode.
+        snap = self._snapshot()
+        self._optimize_stmt(result)
+        slack = self.unroll_slack
+        if self.speed_unroll and kind is not None:
+            slack = self.speed_unroll_slack
+        if self.debug_unroll and self.unroll_cost:
+            import sys
+            print(f"unroll {name} kind={kind}: cost {self.unroll_cost(result)} against "
+                  f"{self.unroll_cost(stmt)} (slack {slack})",
+                  file=sys.stderr)
+        if self.unroll_cost and self.unroll_cost(result) > self.unroll_cost(stmt) + slack:
+            self._restore(snap)
+            return None
         self._stat("loop_unroll")
         self._changed = True
+        return result
 
-        items: list = []
-        if init_decl is not None:
-            # Keep the loop variable declared (and scoped to this block)
-            # in the declaration-form case; the per-iteration `var = val`
-            # assignments below overwrite its initializer.
-            items.append(copy.deepcopy(init_decl))
-        for i in range(iterations):
-            val = start_val + i * step
-            # var = val
-            # var_name is the induction variable's name (str via _idname).
-            assign = ast.ExpressionStmt(
-                expr=_binop("=", make_identifier(var_name), make_int_lit(val)),
-            )
-            items.append(assign)
-            # Deep copy of body statements
-            for s in body_stmts:
-                items.append(copy.deepcopy(s))
+    # ---- an if with nothing to do (docs/dead_test.md)
 
-        return ast.CompoundStmt(items=items)
+    def _is_empty_stmt(self, stmt) -> bool:
+        """No code: ``;``, or a block of such statements."""
+        if isinstance(stmt, ast.EmptyStmt):
+            return True
+        return (isinstance(stmt, ast.CompoundStmt)
+                and all(self._is_empty_stmt(i) for i in stmt.items or []))
+
+    def _dead_if(self, stmt) -> bool:
+        """``if (c) ;`` where c has no side effect and reads no volatile
+        object.  A call, an assignment, ``++`` and a volatile access make
+        the test a statement of its own."""
+        if isinstance(stmt, ast.IfStmt):
+            pass
+        elif isinstance(stmt, ast.IfStmtElse):
+            if not self._is_empty_stmt(stmt.else_branch):
+                return False
+        else:
+            return False
+        return (self._is_empty_stmt(stmt.then_branch)
+                and self._known_pure(stmt.condition)
+                and not self._expr_is_impure(stmt.condition))
+
+    def _known_pure(self, e) -> bool:
+        """True only for node types known to have no side effect.  The
+        uc_core test has no case for a comma expression, a statement
+        expression and other node types and calls them pure, so a
+        positive list is used here."""
+        if isinstance(e, (ast.Identifier, ast.IntLiteral, ast.CharLiteral,
+                          ast.FloatLiteral, ast.StringLiteral)):
+            return True
+        if isinstance(e, (ast.UnaryOp, ast.PostfixOp)):
+            op = e.op.text if hasattr(e.op, "text") else e.op
+            return op not in ("++", "--") and self._known_pure(e.operand)
+        if isinstance(e, ast.BinaryOp):
+            op = e.op.text if hasattr(e.op, "text") else e.op
+            return (op not in ("=", "+=", "-=", "*=", "/=", "%=", "&=",
+                               "|=", "^=", "<<=", ">>=", ",")
+                    and self._known_pure(e.left) and self._known_pure(e.right))
+        if isinstance(e, ast.TernaryOp):
+            return all(self._known_pure(x) for x in
+                       (e.condition, e.true_expr, e.false_expr))
+        if isinstance(e, ast.Cast):
+            return self._known_pure(e.expr)
+        if isinstance(e, ast.Index):
+            return self._known_pure(e.array) and self._known_pure(e.index)
+        if isinstance(e, (ast.Member, ast.ArrowMember)):
+            return self._known_pure(e.obj)
+        return False
+
+    def _never_entered(self, stmt):
+        """Discard zero-trip statements before expanding the body to assembly.
+
+        Retain possible side entries, declarations, calls and opaque assembly.
+        A for initializer must still execute, so require an empty one.
+        """
+        if not self.speed_unroll:
+            return False
+        if (isinstance(stmt, ast.ForStmt)
+                and (stmt.init is None or isinstance(stmt.init, ast.EmptyStmt))):
+            code = [stmt.body, stmt.update]
+        elif isinstance(stmt, ast.IfStmt) and not getattr(stmt, "else_branch", None):
+            code = stmt.then_branch
+        else:
+            return False
+        return (isinstance(stmt.condition, ast.IntLiteral) and _iv(stmt.condition) == 0
+                and not self._contains_flow_control(code) and not _has_declaration(code)
+                and not _size_of_tree(code)[1])
 
     @staticmethod
     def _get_flat_stmts(body) -> list | None:
@@ -2104,33 +2519,6 @@ class ASTOptimizer:
         return None
 
     @staticmethod
-    def _contains_flow_control(node) -> bool:
-        """Check if a statement contains break, continue, goto, or labels."""
-        if isinstance(node, (ast.BreakStmt, ast.ContinueStmt, ast.GotoStmt)):
-            return True
-        if isinstance(node, (ast.LabelStmt,) + _CASE):
-            return True
-        if isinstance(node, ast.CompoundStmt):
-            return any(ASTOptimizer._contains_flow_control(item) for item in node.items)
-        if isinstance(node, (ast.IfStmt, ast.IfStmtElse)):
-            if ASTOptimizer._contains_flow_control(node.then_branch):
-                return True
-            else_b = getattr(node, "else_branch", None)
-            if else_b and ASTOptimizer._contains_flow_control(else_b):
-                return True
-        if isinstance(node, (ast.WhileStmt, ast.DoWhileStmt)):
-            return ASTOptimizer._contains_flow_control(node.body)
-        if isinstance(node, ast.ForStmt):
-            return ASTOptimizer._contains_flow_control(node.body)
-        if isinstance(node, ast.ExpressionStmt):
-            return False
-        if isinstance(node, ast.ReturnStmt):
-            return False
-        return False
-
-    # === Utility methods ===
-
-    @staticmethod
     def _log2_if_power_of_2(n: int) -> int | None:
         """Return log2(n) if n is a power of 2, else None."""
         if n <= 0 or (n & (n - 1)) != 0:
@@ -2143,162 +2531,8 @@ class ASTOptimizer:
         return (isinstance(a, ast.Identifier) and isinstance(b, ast.Identifier)
                 and _idname(a) == _idname(b))
 
-    @staticmethod
-    def _is_unsigned_literal(*exprs: ast.Expression) -> bool:
-        """Check if any IntLiteral is unsigned."""
-        return any(isinstance(e, ast.IntLiteral) and int_flags(e)[2] for e in exprs)
-
-    def _is_effectively_unsigned(self, lit: ast.IntLiteral) -> bool:
-        """Check if a literal is effectively unsigned per C standard 6.4.4.1.
-
-        For hex/octal constants without U suffix, the type is the first that fits:
-        int → unsigned int → long int → unsigned long int → ...
-        """
-        if int_flags(lit)[2]:
-            return True
-        if not int_flags(lit)[3]:
-            return False
-        tc = self.type_config
-        if not int_flags(lit)[0]:
-            # Exceeds signed int, fits unsigned int?
-            if _iv(lit) > tc.int_max and _iv(lit) <= tc.uint_max:
-                return True
-            if _iv(lit) > tc.long_max and _iv(lit) <= tc.ulong_max:
-                return True
-            return False
-        # Hex with L suffix: unsigned long if > LONG_MAX but <= ULONG_MAX
-        if _iv(lit) > tc.long_max and _iv(lit) <= tc.ulong_max:
-            return True
-        return False
-
-    def _literal_mask(self, lit: ast.IntLiteral) -> int:
-        """Get bitmask for an IntLiteral based on its effective type width.
-
-        Per C standard 6.4.4.1, constant type is determined by value and suffix:
-        - Decimal without suffix: int → long → long long
-        - Hex/octal without suffix: int → unsigned int → long → unsigned long → ...
-        - U suffix: unsigned int → unsigned long → unsigned long long
-        - LU/UL suffix: unsigned long → unsigned long long
-        - LLU/ULL suffix: unsigned long long
-        If value exceeds the range of the current type, promote to next.
-        """
-        tc = self.type_config
-        int_mask = tc.uint_max
-        long_mask = tc.ulong_max
-        long_long_mask = tc.ulong_long_max
-        val = int_value(lit)
-        is_long, is_long_long, is_unsigned, is_hex = int_flags(lit)
-        if is_long_long:
-            return long_long_mask
-        if is_long and is_unsigned:
-            # LU/UL suffix: unsigned long, then unsigned long long.
-            if val > tc.ulong_max or val < 0:
-                return long_long_mask
-            return long_mask
-        if is_long:
-            # L suffix on hex/octal: long → unsigned long → long long → ulong long.
-            # L suffix on decimal: long → long long.
-            if is_hex:
-                if val > tc.ulong_max or val < -(tc.long_max + 1):
-                    return long_long_mask
-                if val > tc.long_max:
-                    return long_mask
-                return long_mask
-            if val > tc.long_max or val < -(tc.long_max + 1):
-                return long_long_mask
-            return long_mask
-        if is_hex or is_unsigned:
-            if val > tc.uint_max or val < -(tc.int_max + 1):
-                if val > tc.ulong_max:
-                    return long_long_mask
-                return long_mask
-            return int_mask
-        # Decimal, no suffix
-        if val > tc.int_max or val < -(tc.int_max + 1):
-            if val > tc.long_max or val < -(tc.long_max + 1):
-                return long_long_mask
-            return long_mask
-        return int_mask
-
-    def _fold_constants(self, op: str, a: int, b: int, unsigned: bool,
-                        mask: int = 0xFFFF) -> int | None:
-        """Evaluate a constant binary expression. Returns None if not foldable."""
-        try:
-            if op == "+":
-                return (a + b) & mask
-            elif op == "-":
-                return (a - b) & mask
-            elif op == "*":
-                return (a * b) & mask
-            elif op == "/":
-                if b == 0:
-                    return None
-                if unsigned:
-                    return (a & mask) // (b & mask)
-                else:
-                    sa = self._to_signed(a, mask)
-                    sb = self._to_signed(b, mask)
-                    return int(sa / sb) & mask
-            elif op == "%":
-                if b == 0:
-                    return None
-                if unsigned:
-                    return (a & mask) % (b & mask)
-                else:
-                    sa = self._to_signed(a, mask)
-                    sb = self._to_signed(b, mask)
-                    q = int(sa / sb)
-                    return (sa - q * sb) & mask
-            elif op == "&":
-                return a & b
-            elif op == "|":
-                return a | b
-            elif op == "^":
-                return a ^ b
-            elif op == "<<":
-                return (a << b) & mask
-            elif op == ">>":
-                if unsigned:
-                    return (a & mask) >> b
-                else:
-                    sa = self._to_signed(a, mask)
-                    return (sa >> b) & mask
-            elif op == "==":
-                return 1 if (a & mask) == (b & mask) else 0
-            elif op == "!=":
-                return 1 if (a & mask) != (b & mask) else 0
-            elif op == "<":
-                if unsigned:
-                    return 1 if (a & mask) < (b & mask) else 0
-                else:
-                    return 1 if self._to_signed(a, mask) < self._to_signed(b, mask) else 0
-            elif op == ">":
-                if unsigned:
-                    return 1 if (a & mask) > (b & mask) else 0
-                else:
-                    return 1 if self._to_signed(a, mask) > self._to_signed(b, mask) else 0
-            elif op == "<=":
-                if unsigned:
-                    return 1 if (a & mask) <= (b & mask) else 0
-                else:
-                    return 1 if self._to_signed(a, mask) <= self._to_signed(b, mask) else 0
-            elif op == ">=":
-                if unsigned:
-                    return 1 if (a & mask) >= (b & mask) else 0
-                else:
-                    return 1 if self._to_signed(a, mask) >= self._to_signed(b, mask) else 0
-        except (ZeroDivisionError, OverflowError, ValueError):
-            return None
-        return None
-
-    @staticmethod
-    def _to_signed(val: int, mask: int) -> int:
-        """Convert unsigned int to signed using mask width."""
-        val = val & mask  # Ensure value is in unsigned range first
-        sign_bit = (mask >> 1) + 1
-        if val & sign_bit:
-            return val - (mask + 1)
-        return val
+    def _literal_mask(self, lit):
+        return (1 << self._bits(self._literal_type(lit)[0])) - 1
 
     def _sizeof_type(self, t) -> int | None:
         """Compute sizeof(type) at compile time on the declarator-shape AST.
@@ -2322,15 +2556,10 @@ class ASTOptimizer:
     def _sizeof_decl_specs(self, decl_specs) -> int | None:
         """Walk a decl_specs list and compute size of the resulting base type."""
         type_keywords: list[str] = []
-        signed_kw: bool | None = None
         for spec in decl_specs or []:
             if isinstance(spec, ast.BasicTypeSpec):
                 kw = spec.kw.text
-                if kw in ("signed", "__signed", "__signed__"):
-                    signed_kw = True
-                elif kw == "unsigned":
-                    signed_kw = False
-                else:
+                if kw not in ("signed", "__signed", "__signed__", "unsigned"):
                     type_keywords.append(kw)
             elif isinstance(spec, ast.TypedefNameSpec):
                 # Typedef'd name — would need a typedef table to resolve;
@@ -2519,4 +2748,3 @@ def _declarator_ident(node) -> str | None:
         else:
             return None
     return None
-
