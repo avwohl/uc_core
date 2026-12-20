@@ -6,6 +6,12 @@ All notable changes to uc_core land here. Format follows
 surface (the `uc_core` Python API, the AST node shapes re-exported from
 `uc_core.ast`, and the preprocessor).
 
+## Unreleased
+
+- Preserve strings and character constants when the parser removes
+  attributes and DOS qualifiers. For example, the parser now keeps
+  `"[[]]"` intact when a program reads nested JSON arrays.
+
 ## 0.6.0 — 2026-12-19
 
 - Share the rules for integer literals, promotions and arithmetic conversions

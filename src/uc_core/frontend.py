@@ -234,6 +234,34 @@ def _check_strict_unsupported(source: str, filename: str, template: str,
             filename, line, name, template.format(name=name))
 
 
+_LITERAL_MARKER = re.compile(r"\x00([0-9]+)\n*\x00")
+
+
+def _protect_literals(source: str) -> tuple[str, list[str]]:
+    """Hide data from all declaration scans, including the packed struct scan."""
+    from .preprocessor import Preprocessor
+
+    if not any(c in source for c in ('"', "'", "/*", "//", "\x00")):
+        return source, []
+    # Use the preprocessing tokens so escaped quotes and C23 digit
+    # separators have the same meaning here as in macro arguments.
+    saved = []
+    parts = []
+    start = 0
+    for m in Preprocessor._PP_TOKEN.finditer(source):
+        if not (m.lastgroup == "lit" or (m.lastgroup == "ws" and m[0].startswith("/"))
+                or m[0] == "\x00"):
+            continue
+        parts.append(source[start:m.start()])
+        # An attribute can consume one or more tokens. An index lets us
+        # restore each remaining token. Keep diagnostic line numbers.
+        parts.append("\x00" + str(len(saved)) + "\n" * m[0].count("\n") + "\x00")
+        saved.append(m[0])
+        start = m.end()
+    parts.append(source[start:])
+    return "".join(parts), saved
+
+
 def _strip_attributes(source: str, vector_names: set | None = None) -> str:
     """Strip GCC ``__attribute__`` and C23 ``[[...]]`` attributes, plus
     period DOS-era qualifier keywords (near/far/huge/__cdecl/__pascal/
@@ -1786,6 +1814,7 @@ def parse(
         sys.setrecursionlimit(50_000)
     from .unicode_identifiers import expand_ucns, mangle_source
     source = mangle_source(expand_ucns(source))
+    source, literals = _protect_literals(source)
     # Record `__attribute__((packed))` targets BEFORE `_strip_attributes`
     # erases them. Two source-text shapes recognised: a named struct
     # (`struct foo { ... } __attribute__((packed));`) is keyed by the
@@ -1803,6 +1832,8 @@ def parse(
         packed_typedef_names.add(m.group(1))
     vector_names: set = set()
     pre = _strip_attributes(source, vector_names)
+    if literals:
+        pre = _LITERAL_MARKER.sub(lambda m: literals[int(m[1])], pre)
     pre = _fill_tail_labels(pre)
     pre = _rename_block_scope_typedefs(pre, filename, seed_typedefs)
     pre = _rename_block_scope_tags(pre, filename)
