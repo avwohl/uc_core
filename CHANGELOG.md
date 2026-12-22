@@ -6,7 +6,7 @@ All notable changes to uc_core land here. Format follows
 surface (the `uc_core` Python API, the AST node shapes re-exported from
 `uc_core.ast`, and the preprocessor).
 
-## Unreleased
+## 0.6.1 — 2026-12-21
 
 - Preserve strings and character constants when the parser removes
   attributes and DOS qualifiers. For example, the parser now keeps
